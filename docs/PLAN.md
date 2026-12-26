@@ -263,7 +263,7 @@ Content-Type: application/json
 | Bad or missing API key | `401` |
 | Body over the configured limit | `413`, enforced while reading, not only from `Content-Length` |
 | Not `application/json`, or a compressed body | `415` |
-| Postgres unavailable | `503`, nothing accepted |
+| Postgres unavailable, or connection lost during the commit | `503`: the outcome is not confirmed, and the event may or may not be stored. The client must retry with the same key and the same bytes. |
 
 - **Same body means same bytes.** `{"a":1}` and `{ "a": 1 }` are the same JSON but different
   bodies, so reusing a key with the other formatting returns `422`. A client that retries should
@@ -489,6 +489,10 @@ after it commits.
   endpoints. If a turn finds nothing to claim after locking, `last_claimed_at` is still updated so
   that the turn passes on. This shares turns, not throughput: before step 5, slow endpoints can
   still occupy every send slot.
+- **Order of turns.** Both searches order by `last_claimed_at ASC NULLS FIRST, id ASC`. The column is
+  null until the first claim, and Postgres sorts nulls last in ascending order by default, so
+  without `NULLS FIRST` a new customer or endpoint could wait forever behind busy ones. The `id` is
+  a stable tie-breaker when several are null or equal.
 - **Lease.** The claim commits before the HTTP request, so no transaction is open while sending.
   The total request timeout plus a margin for writing the result must be shorter than the lease.
   This is checked at startup.
@@ -823,6 +827,9 @@ Postgres.
 
 - Several workers claiming at once never hold the same delivery
 - A customer with a large backlog does not keep another customer waiting
+- A new customer, never claimed before, is claimed ahead of a customer with a constant backlog
+- A new endpoint, never claimed before, is claimed ahead of another endpoint of the same customer
+  with a constant backlog
 - Claiming does not block event creation for the same customer
 - Fence: a late result after reclaim is dropped; a result after expiry but before reclaim counts
 - A delivery that crashes its worker every time ends as `failed`
