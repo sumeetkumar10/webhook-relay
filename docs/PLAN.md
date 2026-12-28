@@ -873,6 +873,9 @@ Postgres.
 - Backoff with jitter, maximum attempts, `410`, `Retry-After`
 - Failed list, replay of one delivery, and bulk replay per endpoint
 - Disabling and enabling endpoints
+- Paging for `GET /v1/endpoints`, or a cap on a customer's total number of endpoints. The active
+  endpoint limit does not count disabled ones, so once endpoints can be disabled, their total number
+  and the size of this response have no limit.
 - Crash recovery proven with real processes
 
 **Acceptance criteria**
@@ -893,6 +896,7 @@ Postgres.
 - Disable: waiting deliveries stop with `endpoint_disabled`; a started attempt finishes; an event
   accepted during the disable does not stay `pending`; replay works after enabling, and gets `409`
   before
+- `GET /v1/endpoints` stays bounded for a customer with many disabled endpoints
 - Two concurrent replays of one delivery: one succeeds, the other gets `409`
 - Bulk replay: more deliveries than one batch and than one call; correct count and `has_more`;
   filter by each failure reason; unknown reason gets `400`; other endpoints and other customers are
