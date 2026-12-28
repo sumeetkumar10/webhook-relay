@@ -9,6 +9,13 @@ class NotFoundError(WebhookRelayError):
     """The resource does not exist, or belongs to another customer."""
 
 
+class DatabaseUnavailableError(WebhookRelayError):
+    """Postgres cannot be reached, dropped the connection or did not answer in time.
+
+    If this happens during a commit, the change may or may not be stored.
+    """
+
+
 class InvalidNameError(WebhookRelayError):
     """A customer name is empty, too long or not printable."""
 

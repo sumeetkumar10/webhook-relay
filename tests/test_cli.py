@@ -4,11 +4,12 @@ from uuid import UUID, uuid4
 
 import pytest
 from conftest import run_on_server
+from postgres_faults import unreachable_database
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from webhook_relay.cli import main
 from webhook_relay.clock import SystemClock
-from webhook_relay.database import create_engine
+from webhook_relay.database import Database, create_engine
 from webhook_relay.ids import IdPrefix, format_id
 from webhook_relay.services.api_keys import ApiKeyService
 from webhook_relay.settings import DatabaseSettings
@@ -25,7 +26,7 @@ def authenticate(settings: DatabaseSettings, api_key: str) -> UUID | None:
     async def run() -> UUID | None:
         engine = create_engine(settings)
         try:
-            service = ApiKeyService(async_sessionmaker(engine), SystemClock())
+            service = ApiKeyService(Database(async_sessionmaker(engine)), SystemClock())
             return await service.authenticate(api_key)
         finally:
             await engine.dispose()
@@ -100,6 +101,16 @@ def test_database_error_shows_only_its_type(
     assert main(["customers", "create", "--name", "Acme"]) == 1
     error = capsys.readouterr().err
     assert re.fullmatch(r"Database error: \w+\n", error)
+
+
+def test_unreachable_database(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    down = unreachable_database()
+    monkeypatch.setenv("WEBHOOK_RELAY_DATABASE_HOST", down.database_host)
+    monkeypatch.setenv("WEBHOOK_RELAY_DATABASE_PORT", str(down.database_port))
+    assert main(["customers", "create", "--name", "Acme"]) == 1
+    assert "The database is not available\n" in capsys.readouterr().err
 
 
 def test_connection_is_closed_after_a_command(

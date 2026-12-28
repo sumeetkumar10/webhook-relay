@@ -24,7 +24,7 @@ router = APIRouter(
     tags=["endpoints"],
     route_class=AuthenticatedRoute,
     dependencies=[documented_bearer],
-    responses={401: {"model": ErrorResponse}},
+    responses={code: {"model": ErrorResponse} for code in (401, 503)},
 )
 
 
@@ -36,7 +36,10 @@ router = APIRouter(
 async def register_endpoint(
     body: EndpointCreate, customer_id: CustomerId, services: ServicesDep, response: Response
 ) -> EndpointCreatedResponse:
-    """Register an endpoint. Only this response shows the signing secret."""
+    """Register an endpoint. Only this response shows the signing secret.
+
+    After a 503 the endpoint may exist, so list the endpoints before trying again.
+    """
     created = await services.endpoints.register(customer_id, body.url)
     response.headers["Cache-Control"] = "no-store"
     return EndpointCreatedResponse(

@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from webhook_relay.api.app import create_app
 from webhook_relay.clock import SystemClock
 from webhook_relay.crypto import SecretCipher
-from webhook_relay.database import create_engine
+from webhook_relay.database import Database, create_engine
 from webhook_relay.errors import EndpointLimitError
 from webhook_relay.models import Endpoint
 from webhook_relay.repositories import customers
@@ -34,7 +34,7 @@ async def engine(database: DatabaseSettings) -> AsyncIterator[AsyncEngine]:
 
 def service_on(engine: AsyncEngine) -> EndpointService:
     return EndpointService(
-        async_sessionmaker(engine, expire_on_commit=False),
+        Database(async_sessionmaker(engine, expire_on_commit=False)),
         SystemClock(),
         SecretCipher(secrets.token_bytes(32)),
         UrlPolicy(frozenset({443}), frozenset()),

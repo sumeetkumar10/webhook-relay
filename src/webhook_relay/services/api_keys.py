@@ -2,13 +2,15 @@
 
 import hashlib
 import secrets
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from webhook_relay.clock import Clock
+from webhook_relay.database import Database
 from webhook_relay.errors import NotFoundError
 from webhook_relay.models import ApiKey
 from webhook_relay.repositories import api_keys, customers
@@ -38,8 +40,8 @@ def hash_api_key(plaintext: str) -> bytes:
 
 
 class ApiKeyService:
-    def __init__(self, sessions: async_sessionmaker[AsyncSession], clock: Clock) -> None:
-        self._sessions = sessions
+    def __init__(self, database: Database, clock: Clock) -> None:
+        self._database = database
         self._clock = clock
 
     async def create(self, customer_id: UUID) -> NewApiKey:
@@ -52,32 +54,43 @@ class ApiKeyService:
             display_prefix=plaintext[:DISPLAY_PREFIX_LENGTH],
             created_at=self._clock.now(),
         )
-        async with self._sessions.begin() as session:
+
+        async def store(session: AsyncSession) -> None:
             await _require_customer(session, customer_id)
             api_keys.add(session, api_key)
+
+        await self._database.transaction(store)
         return NewApiKey(id=api_key.id, plaintext=plaintext)
 
     async def list_for_customer(self, customer_id: UUID) -> list[ApiKeyInfo]:
-        async with self._sessions() as session:
+
+        async def read(session: AsyncSession) -> Sequence[ApiKey]:
             await _require_customer(session, customer_id)
-            found = await api_keys.list_for_customer(session, customer_id)
+            return await api_keys.list_for_customer(session, customer_id)
+
+        found = await self._database.transaction(read)
         return [
             ApiKeyInfo(key.id, key.display_prefix, key.created_at, key.revoked_at) for key in found
         ]
 
     async def revoke(self, key_id: UUID) -> bool:
         """Revoke a key at once. Returns False if it was already revoked."""
-        async with self._sessions.begin() as session:
+
+        async def store(session: AsyncSession) -> bool:
             if await api_keys.revoke(session, key_id, self._clock.now()):
                 return True
             if not await api_keys.exists(session, key_id):
                 raise NotFoundError("API key not found")
             return False
 
+        return await self._database.transaction(store)
+
     async def authenticate(self, plaintext: str) -> UUID | None:
         """Return the customer of a valid key. Never cached, so that revoking works at once."""
-        async with self._sessions() as session:
-            return await api_keys.find_customer_id(session, hash_api_key(plaintext))
+        key_hash = hash_api_key(plaintext)
+        return await self._database.transaction(
+            lambda session: api_keys.find_customer_id(session, key_hash)
+        )
 
 
 async def _require_customer(session: AsyncSession, customer_id: UUID) -> None:

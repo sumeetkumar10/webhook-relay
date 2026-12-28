@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from webhook_relay.api.app import create_app
 from webhook_relay.clock import SystemClock
-from webhook_relay.database import DATABASE_ERRORS, create_engine
+from webhook_relay.database import DATABASE_ERRORS, Database, create_engine
 from webhook_relay.services.api_keys import ApiKeyService
 from webhook_relay.services.customers import CustomerService
 from webhook_relay.settings import (
@@ -144,8 +144,8 @@ class TestCustomer:
 
 
 async def create_customer(sessions: async_sessionmaker[AsyncSession]) -> TestCustomer:
-    customer_id = await CustomerService(sessions, SystemClock()).create("Test customer")
-    key = await ApiKeyService(sessions, SystemClock()).create(customer_id)
+    customer_id = await CustomerService(Database(sessions), SystemClock()).create("Test customer")
+    key = await ApiKeyService(Database(sessions), SystemClock()).create(customer_id)
     return TestCustomer(id=customer_id, key_id=key.id, api_key=key.plaintext)
 
 

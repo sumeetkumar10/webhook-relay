@@ -10,7 +10,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from webhook_relay.clock import SystemClock
-from webhook_relay.database import DATABASE_ERRORS, create_engine
+from webhook_relay.database import DATABASE_ERRORS, Database, create_engine
 from webhook_relay.errors import WebhookRelayError
 from webhook_relay.ids import IdPrefix, format_id, parse_id
 from webhook_relay.services.api_keys import ApiKeyService
@@ -35,19 +35,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 async def _run(arguments: argparse.Namespace, settings: DatabaseSettings) -> None:
     engine = create_engine(settings)
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    database = Database(async_sessionmaker(engine, expire_on_commit=False))
     clock = SystemClock()
     try:
         match arguments.resource, arguments.action:
             case "customers", "create":
-                customer_id = await CustomerService(sessions, clock).create(arguments.name)
+                customer_id = await CustomerService(database, clock).create(arguments.name)
                 print(format_id(IdPrefix.CUSTOMER, customer_id))
             case "api-keys", "create":
-                await _create_key(ApiKeyService(sessions, clock), arguments.customer)
+                await _create_key(ApiKeyService(database, clock), arguments.customer)
             case "api-keys", "list":
-                await _list_keys(ApiKeyService(sessions, clock), arguments.customer)
+                await _list_keys(ApiKeyService(database, clock), arguments.customer)
             case "api-keys", "revoke":
-                changed = await ApiKeyService(sessions, clock).revoke(arguments.key)
+                changed = await ApiKeyService(database, clock).revoke(arguments.key)
                 print("Revoked" if changed else "Already revoked")
     finally:
         await engine.dispose()

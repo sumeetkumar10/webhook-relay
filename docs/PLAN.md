@@ -235,6 +235,16 @@ Registering an endpoint returns `400` if the URL is not acceptable or its port i
 active endpoint limit. Replaying one delivery returns `409` if it is not `failed` or its endpoint is
 disabled.
 
+Every `/v1` route returns `503` with error code `service_unavailable` if Postgres cannot be reached,
+drops the connection or does not answer in time. This includes the API key check. Errors that Postgres
+reports about our own data or SQL, such as a violated constraint, are `500`.
+
+**`503` when registering an endpoint.** If the connection is lost during the commit, the endpoint may
+exist although the client never saw its signing secret. Registration has no idempotency key, so a
+blind retry can create a second endpoint, and the first one counts towards the limit and receives
+events that the client cannot verify. Clients should call `GET /v1/endpoints` before retrying. The
+secret of such an endpoint cannot be shown again; from step 4 it can be disabled.
+
 ### POST /v1/events
 
 The raw request body **is** the payload. There is no wrapper object. Everything about the request
@@ -699,6 +709,8 @@ same `webhook-id` twice.
 | Dispatcher | After publishing | Nothing to do, the message is on its way | None needed | No |
 | Postgres | Down while accepting | `503`, nothing accepted | Client retries with the same key | No |
 | Postgres | Connection lost during the accept commit | Client gets `503`; the event may or may not be stored | Client retries with the same key, which settles it | No |
+| Postgres | Down while serving any other `/v1` request | `503`, also when it fails during the API key check | Client retries | Not applicable |
+| Postgres | Connection lost during the commit of `POST /v1/endpoints` | Client gets `503`; the endpoint may exist, but nobody has seen its secret | Client lists its endpoints before retrying, and registers a new one if needed | Not applicable |
 | Postgres | Down while claiming or dispatching | Nothing is claimed; processes back off and reconnect | Continues when Postgres is back | No |
 | Postgres | Down when a result is written | Worker retries the write for a limited time | If it gives up, the lease expires and the delivery is sent again | Yes |
 | Postgres | Restart | Committed data survives | Automatic | See the rows above |

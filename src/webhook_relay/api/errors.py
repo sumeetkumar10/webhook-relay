@@ -7,7 +7,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
-from webhook_relay.errors import EndpointLimitError, InvalidUrlError, NotFoundError
+from webhook_relay.errors import (
+    DatabaseUnavailableError,
+    EndpointLimitError,
+    InvalidUrlError,
+    NotFoundError,
+)
 
 
 def error_response(
@@ -41,6 +46,10 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(EndpointLimitError)
     async def handle_endpoint_limit(_: Request, error: EndpointLimitError) -> JSONResponse:
         return error_response(409, "endpoint_limit_reached", str(error))
+
+    @app.exception_handler(DatabaseUnavailableError)
+    async def handle_unavailable(_: Request, __: DatabaseUnavailableError) -> JSONResponse:
+        return error_response(503, "service_unavailable", "The service is temporarily unavailable")
 
     @app.exception_handler(Exception)
     async def handle_unexpected_error(_: Request, __: Exception) -> JSONResponse:

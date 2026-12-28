@@ -5,10 +5,11 @@ from datetime import datetime
 from typing import Literal, cast
 from uuid import UUID, uuid4
 
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from webhook_relay.clock import Clock
 from webhook_relay.crypto import SecretCipher, format_signing_secret, generate_signing_secret
+from webhook_relay.database import Database
 from webhook_relay.errors import EndpointLimitError, NotFoundError
 from webhook_relay.models import Endpoint
 from webhook_relay.repositories import customers, endpoints
@@ -37,13 +38,13 @@ class NewEndpoint:
 class EndpointService:
     def __init__(
         self,
-        sessions: async_sessionmaker[AsyncSession],
+        database: Database,
         clock: Clock,
         cipher: SecretCipher,
         url_policy: UrlPolicy,
         max_active: int,
     ) -> None:
-        self._sessions = sessions
+        self._database = database
         self._clock = clock
         self._cipher = cipher
         self._url_policy = url_policy
@@ -66,7 +67,8 @@ class EndpointService:
             created_at=now,
             updated_at=now,
         )
-        async with self._sessions.begin() as session:
+
+        async def store(session: AsyncSession) -> None:
             # The lock makes registrations of one customer take turns. The count must be a separate
             # statement after it, or it could miss an endpoint that was committed while waiting.
             if not await customers.lock(session, customer_id):
@@ -76,16 +78,20 @@ class EndpointService:
                     f"The limit of {self._max_active} active endpoints is reached"
                 )
             endpoints.add(session, endpoint)
+
+        await self._database.transaction(store)
         return NewEndpoint(_to_info(endpoint), format_signing_secret(secret))
 
     async def list_for_customer(self, customer_id: UUID) -> list[EndpointInfo]:
-        async with self._sessions() as session:
-            found = await endpoints.list_for_customer(session, customer_id)
+        found = await self._database.transaction(
+            lambda session: endpoints.list_for_customer(session, customer_id)
+        )
         return [_to_info(endpoint) for endpoint in found]
 
     async def get(self, customer_id: UUID, endpoint_id: UUID) -> EndpointInfo:
-        async with self._sessions() as session:
-            endpoint = await endpoints.find(session, customer_id, endpoint_id)
+        endpoint = await self._database.transaction(
+            lambda session: endpoints.find(session, customer_id, endpoint_id)
+        )
         if endpoint is None:
             raise NotFoundError("Endpoint not found")
         return _to_info(endpoint)

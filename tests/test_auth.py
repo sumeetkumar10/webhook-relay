@@ -4,6 +4,7 @@ from conftest import TestCustomer
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from webhook_relay.clock import SystemClock
+from webhook_relay.database import Database
 from webhook_relay.services.api_keys import ApiKeyService
 
 UNAUTHORIZED = {"error": {"code": "unauthorized", "message": "Missing or invalid API key"}}
@@ -22,7 +23,7 @@ async def test_every_refused_key_gets_the_same_response(
     other_customer: TestCustomer,
     sessions: async_sessionmaker[AsyncSession],
 ) -> None:
-    await ApiKeyService(sessions, SystemClock()).revoke(other_customer.key_id)
+    await ApiKeyService(Database(sessions), SystemClock()).revoke(other_customer.key_id)
     key = customer.api_key
     refused: list[dict[str, str]] = [
         {},
@@ -76,7 +77,7 @@ async def test_revoking_applies_to_the_next_request(
     customer: TestCustomer,
     sessions: async_sessionmaker[AsyncSession],
 ) -> None:
-    service = ApiKeyService(sessions, SystemClock())
+    service = ApiKeyService(Database(sessions), SystemClock())
     second_key = await service.create(customer.id)
     assert (await client.get("/v1/endpoints", headers=customer.auth)).status_code == 200
     await service.revoke(customer.key_id)

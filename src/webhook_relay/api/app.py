@@ -15,7 +15,7 @@ from webhook_relay.api.dependencies import Services
 from webhook_relay.api.errors import install_error_handlers
 from webhook_relay.clock import Clock, SystemClock
 from webhook_relay.crypto import SecretCipher
-from webhook_relay.database import close_engine, create_engine
+from webhook_relay.database import Database, close_engine, create_engine
 from webhook_relay.logging import configure_logging
 from webhook_relay.services.api_keys import ApiKeyService
 from webhook_relay.services.endpoints import EndpointService
@@ -55,7 +55,7 @@ class RequestLogMiddleware:
 def create_app(settings: ApiSettings, clock: Clock | None = None) -> FastAPI:
     clock = clock or SystemClock()
     engine = create_engine(settings)
-    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    database = Database(async_sessionmaker(engine, expire_on_commit=False))
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -65,9 +65,9 @@ def create_app(settings: ApiSettings, clock: Clock | None = None) -> FastAPI:
     app = FastAPI(title="webhook-relay", lifespan=lifespan)
     app.state.services = Services(
         readiness=ReadinessService(engine, settings.readiness_timeout_seconds),
-        api_keys=ApiKeyService(sessions, clock),
+        api_keys=ApiKeyService(database, clock),
         endpoints=EndpointService(
-            sessions,
+            database,
             clock,
             SecretCipher(settings.encryption_key_bytes()),
             settings.url_policy(),

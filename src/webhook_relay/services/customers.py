@@ -2,17 +2,18 @@
 
 from uuid import UUID, uuid4
 
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from webhook_relay.clock import Clock
+from webhook_relay.database import Database
 from webhook_relay.errors import InvalidNameError
 from webhook_relay.models import MAX_NAME_LENGTH, Customer
 from webhook_relay.repositories import customers
 
 
 class CustomerService:
-    def __init__(self, sessions: async_sessionmaker[AsyncSession], clock: Clock) -> None:
-        self._sessions = sessions
+    def __init__(self, database: Database, clock: Clock) -> None:
+        self._database = database
         self._clock = clock
 
     async def create(self, name: str) -> UUID:
@@ -21,6 +22,9 @@ class CustomerService:
         if not name.isprintable():
             raise InvalidNameError("The name must contain only printable characters")
         customer = Customer(id=uuid4(), name=name, created_at=self._clock.now())
-        async with self._sessions.begin() as session:
+
+        async def store(session: AsyncSession) -> None:
             customers.add(session, customer)
+
+        await self._database.transaction(store)
         return customer.id
