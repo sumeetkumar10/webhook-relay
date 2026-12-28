@@ -15,8 +15,9 @@ RUN useradd --system --uid 10001 --no-create-home app
 ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY --from=build /app/.venv ./.venv
-COPY alembic.ini ./
-COPY migrations ./migrations
+# The app user must be able to read these, whatever permissions the checkout has.
+COPY --chmod=u=rwX,go=rX alembic.ini ./
+COPY --chmod=u=rwX,go=rX migrations ./migrations
 USER app
 EXPOSE 8000
 CMD ["uvicorn", "webhook_relay.api.app:app_from_environment", "--factory", "--host", "0.0.0.0", "--port", "8000"]

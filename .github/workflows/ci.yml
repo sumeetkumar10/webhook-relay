@@ -66,6 +66,8 @@ jobs:
             echo "WEBHOOK_RELAY_DATABASE_PASSWORD=$(openssl rand -hex 24)"
             echo "WEBHOOK_RELAY_ENCRYPTION_KEY=$(openssl rand -base64 32)"
           } > .env
+      - name: Make the checkout private, as a strict umask does
+        run: chmod -R go= alembic.ini migrations src pyproject.toml uv.lock LICENSE
       - name: Build the image
         run: docker compose build api
       - name: Start the stack
