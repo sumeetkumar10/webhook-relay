@@ -55,7 +55,9 @@ class RequestLogMiddleware:
 def create_app(settings: ApiSettings, clock: Clock | None = None) -> FastAPI:
     clock = clock or SystemClock()
     engine = create_engine(settings)
-    database = Database(async_sessionmaker(engine, expire_on_commit=False))
+    database = Database(
+        async_sessionmaker(engine, expire_on_commit=False), settings.database_timeout_seconds
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:

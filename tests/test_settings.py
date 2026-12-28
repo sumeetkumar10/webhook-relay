@@ -73,6 +73,7 @@ def test_database_settings_do_not_need_the_encryption_key(monkeypatch: pytest.Mo
         ("RECEIVER_ALLOWLIST", "http://receiver.test:8080"),
         ("MAX_ACTIVE_ENDPOINTS", "0"),
         ("READINESS_TIMEOUT_SECONDS", "0"),
+        ("DATABASE_TIMEOUT_SECONDS", "0"),
         ("ENCRYPTION_KEY", ""),
         ("ENCRYPTION_KEY", "not base64 at all!"),
         ("ENCRYPTION_KEY", base64.b64encode(b"k" * 31).decode()),

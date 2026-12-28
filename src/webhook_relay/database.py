@@ -65,23 +65,67 @@ async def close_engine(engine: AsyncEngine, timeout_seconds: float) -> None:
 class Database:
     """Runs the transactions of the services."""
 
-    def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(
+        self, sessions: async_sessionmaker[AsyncSession], timeout_seconds: float | None = None
+    ) -> None:
         self._sessions = sessions
+        self._timeout_seconds = timeout_seconds
+        self._running: set[asyncio.Task[object]] = set()
 
     async def transaction[T](self, work: Callable[[AsyncSession], Awaitable[T]]) -> T:
         """Run the work in one transaction and commit it.
+
+        One time limit covers everything: waiting for a connection, connecting, the pre-ping, every
+        query and the commit. When it passes, the connection is closed and never used again.
 
         Raises DatabaseUnavailableError if Postgres is the problem. All other errors stay as they
         are, because they are mistakes in our data or code.
         """
         try:
-            async with self._sessions.begin() as session:
-                return await work(session)
+            return await self._run_in_time(work)
         except DATABASE_ERRORS as error:
             if not _is_unavailable(error):
                 raise
             logger.warning("Postgres is not available: %s", type(error).__name__)
             raise DatabaseUnavailableError("The database is not available") from error
+
+    async def _run_in_time[T](self, work: Callable[[AsyncSession], Awaitable[T]]) -> T:
+        # A separate task, because closing a connection that hangs also takes time. The caller gets
+        # its answer at the limit, and the task cleans up behind it.
+        task = asyncio.create_task(self._run(work))
+        self._running.add(task)
+        task.add_done_callback(self._forget)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=self._timeout_seconds)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        if not done:
+            task.cancel()
+            raise TimeoutError
+        return task.result()
+
+    def _forget(self, task: asyncio.Task[object]) -> None:
+        self._running.discard(task)
+        if not task.cancelled():
+            # Marks an error as seen, or asyncio complains if closing a dead connection failed.
+            task.exception()
+
+    async def _run[T](self, work: Callable[[AsyncSession], Awaitable[T]]) -> T:
+        # Not "async with self._sessions.begin()": it always waits for its commit or rollback to
+        # end, even when cancelled, so it would hang together with Postgres.
+        session = self._sessions()
+        try:
+            result = await work(session)
+            await session.commit()
+        except asyncio.CancelledError:
+            await session.invalidate()
+            raise
+        except BaseException:
+            await session.close()
+            raise
+        await session.close()
+        return result
 
 
 def _is_unavailable(error: Exception) -> bool:

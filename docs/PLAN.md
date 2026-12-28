@@ -239,6 +239,13 @@ Every `/v1` route returns `503` with error code `service_unavailable` if Postgre
 drops the connection or does not answer in time. This includes the API key check. Errors that Postgres
 reports about our own data or SQL, such as a violated constraint, are `500`.
 
+**Longest wait for Postgres.** One time limit (`database timeout`, 5 seconds by default) covers a
+whole transaction: waiting for a pooled connection, connecting, the pre-ping, every query and the
+commit. A connection that reaches it is closed, not reused. A `/v1` request runs at most two
+transactions, the API key check and its own work, so it spends at most 10 seconds on Postgres. If
+Postgres already hangs when the request arrives, it ends after 5 seconds. Migrations and the CLI have
+no such limit.
+
 **`503` when registering an endpoint.** If the connection is lost during the commit, the endpoint may
 exist although the client never saw its signing secret. Registration has no idempotency key, so a
 blind retry can create a second endpoint, and the first one counts towards the limit and receives
@@ -673,6 +680,7 @@ These are starting values chosen by reasoning, not measurements. All are configu
 |---|---|---|
 | Maximum payload | 256 KiB | The spec recommends staying under about 20 KB; this leaves room |
 | Active endpoints per customer | 20 | Limits fan-out in the accept transaction |
+| Database timeout, per API transaction | 5 s | Long compared with any query here; a request has at most two transactions |
 | Total request timeout | 15 s | Lower end of the spec's 15 to 30 s |
 | Lease | 45 s | Request timeout plus a wide margin for the result |
 | Shutdown grace period | 30 s | Longer than timeout plus margin |
