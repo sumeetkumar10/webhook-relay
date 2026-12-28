@@ -1,6 +1,6 @@
 # webhook-relay: design and build plan
 
-**Status:** planning. Nothing described here is built yet.
+**Status:** step 1 is built. Steps 2 to 7 are not.
 
 ## Contents
 
@@ -121,7 +121,7 @@ constraint. Queries run at `READ COMMITTED`.
 | Column | Notes |
 |---|---|
 | `id` | Primary key |
-| `name` | Not null |
+| `name` | Not null, 1 to 200 characters |
 | `max_in_flight` | Not null, `CHECK > 0`. Added in step 5. |
 | `last_claimed_at` | Null until the first claim. Used to take turns between customers. |
 | `created_at` | |
@@ -141,7 +141,7 @@ constraint. Queries run at `READ COMMITTED`.
 | Column | Notes |
 |---|---|
 | `id`, `customer_id` | Primary key; foreign key; `UNIQUE (customer_id, id)` for the composite foreign key below |
-| `url` | Not null |
+| `url` | Not null, at most 2048 characters |
 | `status` | `active` or `disabled` |
 | `secret_ciphertext`, `secret_key_id` | Encrypted signing secret, and which encryption key was used |
 | `max_in_flight` | Not null, `CHECK > 0`. Added in step 5. |
@@ -743,7 +743,7 @@ internet are not trusted.
 | Service used to send traffic at a third party | In-flight and endpoint limits, backoff | URL ownership is not verified in v1 (open question) |
 | Malicious receiver holds connections or sends huge responses | Total deadline, read limit, no decompression | None known |
 | Secrets in logs | Never logged; settings use secret types; covered by a test | None known |
-| Malicious dependency release | Lock file, 7-day minimum age for hand-pinned versions, new dependencies need approval | Transitive packages may be newer than 7 days |
+| Malicious dependency release | Lock file, 7-day minimum age for hand-pinned versions and all locked Python packages, new dependencies need approval | A bad release that nobody notices within 7 days |
 
 ## 10. Build order
 
@@ -788,6 +788,8 @@ Postgres.
 
 - `events` and `deliveries` tables, `POST /v1/events`, `GET /v1/events/{id}`
 - Raw body handling, JSON and size checks, idempotency, fan-out
+- A request size limit for `POST /v1/endpoints`. After step 1 it has none: the URL length is checked
+  only once the whole body has been read. It uses the same check while reading as events.
 
 **Acceptance criteria**
 
@@ -805,6 +807,7 @@ Postgres.
 - No active endpoints gives `delivery_count` 0; disabled endpoints get no delivery
 - `NaN`, invalid UTF-8, deep nesting, an empty body and an oversized body without
   `Content-Length`
+- An oversized body to `POST /v1/endpoints`, with and without `Content-Length`
 
 ### Step 3: worker
 

@@ -1,0 +1,122 @@
+"""Secrets must not reach the logs, error responses or the database."""
+
+import base64
+import io
+import logging
+from collections.abc import Iterator
+
+import pytest
+from conftest import TestCustomer, api_settings, running_client
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from webhook_relay.api.app import create_app
+from webhook_relay.logging import SafeFormatter
+from webhook_relay.models import Base
+from webhook_relay.settings import DatabaseSettings
+from webhook_relay.url_policy import UrlPolicy
+
+
+@pytest.fixture
+def logs() -> Iterator[io.StringIO]:
+    """Everything that any library logs, at the most detailed level, in our format."""
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(SafeFormatter("%(name)s %(message)s"))
+    loggers = [logging.getLogger(name) for name in ("", "sqlalchemy", "asyncio")]
+    levels = [logger.level for logger in loggers]
+    for logger in loggers:
+        logger.setLevel(logging.DEBUG)
+    loggers[0].addHandler(handler)
+    # The test client logs the URLs that it requests. It is not part of the service.
+    logging.getLogger("httpx").disabled = True
+    yield stream
+    logging.getLogger("httpx").disabled = False
+    loggers[0].removeHandler(handler)
+    for logger, level in zip(loggers, levels, strict=True):
+        logger.setLevel(level)
+
+
+async def dump_database(sessions: async_sessionmaker[AsyncSession]) -> str:
+    async with sessions() as session:
+        rows = [
+            row
+            for table in Base.metadata.tables
+            for row in await session.scalars(text(f"SELECT t::text FROM {table} t"))
+        ]
+    return "\n".join(rows)
+
+
+async def test_full_flow_leaves_no_secret_behind(
+    database: DatabaseSettings,
+    customer: TestCustomer,
+    sessions: async_sessionmaker[AsyncSession],
+    logs: io.StringIO,
+) -> None:
+    settings = api_settings(database)
+    async with running_client(create_app(settings)) as client:
+        created = await client.post(
+            "/v1/endpoints", json={"url": "https://example.com/url-marker"}, headers=customer.auth
+        )
+        secret = created.json()["signing_secret"]
+        await client.get("/v1/endpoints", headers=customer.auth)
+        # Mistakes that put secrets where they do not belong.
+        await client.get(f"/v1/endpoints/{secret}?key={customer.api_key}", headers=customer.auth)
+        await client.get(f"/nowhere/{secret}", headers={"Authorization": f"Basic {secret}"})
+        for body in ({"url": f"https://u:{secret}@example.com/"}, {secret: 1}, {"url": [secret]}):
+            refused = await client.post("/v1/endpoints", json=body, headers=customer.auth)
+            assert refused.status_code in {400, 422}
+            assert secret not in refused.text
+
+    raw = base64.b64decode(secret.removeprefix("whsec_"))
+    secrets_in_any_form = [
+        customer.api_key,
+        customer.api_key.removeprefix("whr_"),
+        customer.api_key.encode().hex(),
+        secret,
+        secret.removeprefix("whsec_"),
+        raw.hex(),
+        secret.encode().hex(),
+        settings.encryption_key.get_secret_value(),
+        settings.encryption_key_bytes().hex(),
+        settings.database_password.get_secret_value(),
+    ]
+    logged, stored = logs.getvalue(), await dump_database(sessions)
+    assert "POST /v1/endpoints 201" in logged
+    assert "INSERT INTO endpoints" in logged
+    assert customer.id.hex in stored.replace("-", "")
+    for value in secrets_in_any_form:
+        assert value not in logged
+        assert value not in stored
+    assert "url-marker" not in "\n".join(
+        line for line in logged.splitlines() if not line.startswith("sqlalchemy")
+    )
+
+
+async def test_database_error_does_not_repeat_the_row(
+    database: DatabaseSettings,
+    customer: TestCustomer,
+    logs: io.StringIO,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Skip our own length check, so that Postgres refuses the row and describes it.
+    monkeypatch.setattr(UrlPolicy, "normalise", lambda _, url: url)
+    url = "https://row-marker.example/" + "p" * 2048
+    app = create_app(api_settings(database))
+    async with running_client(app) as client:
+        response = await client.post("/v1/endpoints", json={"url": url}, headers=customer.auth)
+        assert response.status_code == 500
+        assert response.json() == {
+            "error": {"code": "internal_error", "message": "Internal server error"}
+        }
+
+        with pytest.raises(IntegrityError) as caught:
+            await app.state.services.endpoints.register(customer.id, url)
+    # This is the danger: the message itself does repeat the row.
+    assert "row-marker" in str(caught.value)
+    logging.getLogger("uvicorn.error").error("Exception in ASGI application", exc_info=caught.value)
+    logged = logs.getvalue()
+    assert "sqlalchemy.exc.IntegrityError" in logged
+    assert "Traceback:" in logged
+    assert "row-marker" not in logged

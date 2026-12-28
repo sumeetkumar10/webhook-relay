@@ -5,10 +5,14 @@ import binascii
 from typing import Annotated
 
 from pydantic import Field, SecretStr, ValidationError, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+from webhook_relay.url_policy import Receiver, UrlPolicy, parse_receiver
 
 ENV_PREFIX = "WEBHOOK_RELAY_"
 ENCRYPTION_KEY_BYTES = 32
+
+type Port = Annotated[int, Field(ge=1, le=65535)]
 
 
 class ConfigurationError(Exception):
@@ -37,6 +41,10 @@ class ApiSettings(DatabaseSettings):
     """What the API needs on top of the database settings."""
 
     encryption_key: SecretStr
+    # Both lists are comma-separated in the environment.
+    allowed_endpoint_ports: Annotated[frozenset[Port], NoDecode] = frozenset({443})
+    receiver_allowlist: Annotated[frozenset[Receiver], NoDecode] = frozenset()
+    max_active_endpoints: Annotated[int, Field(ge=1, le=1000)] = 20
     readiness_timeout_seconds: Annotated[float, Field(gt=0, le=60)] = 2.0
     shutdown_timeout_seconds: Annotated[float, Field(gt=0, le=60)] = 5.0
 
@@ -46,8 +54,27 @@ class ApiSettings(DatabaseSettings):
         decode_encryption_key(value)
         return value
 
+    @field_validator("allowed_endpoint_ports", mode="before")
+    @classmethod
+    def _split_ports(cls, value: object) -> object:
+        return _split(value) if isinstance(value, str) else value
+
+    @field_validator("receiver_allowlist", mode="before")
+    @classmethod
+    def _parse_receivers(cls, value: object) -> object:
+        if isinstance(value, str):
+            return frozenset(parse_receiver(item) for item in _split(value))
+        return value
+
+    def url_policy(self) -> UrlPolicy:
+        return UrlPolicy(self.allowed_endpoint_ports, self.receiver_allowlist)
+
     def encryption_key_bytes(self) -> bytes:
         return decode_encryption_key(self.encryption_key)
+
+
+def _split(value: str) -> list[str]:
+    return [item.strip() for item in value.split(",") if item.strip()]
 
 
 def decode_encryption_key(value: SecretStr) -> bytes:

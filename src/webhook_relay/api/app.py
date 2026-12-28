@@ -7,13 +7,18 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import async_sessionmaker
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from webhook_relay.api import health
+from webhook_relay.api import endpoints, health
 from webhook_relay.api.dependencies import Services
 from webhook_relay.api.errors import install_error_handlers
+from webhook_relay.clock import Clock, SystemClock
+from webhook_relay.crypto import SecretCipher
 from webhook_relay.database import close_engine, create_engine
 from webhook_relay.logging import configure_logging
+from webhook_relay.services.api_keys import ApiKeyService
+from webhook_relay.services.endpoints import EndpointService
 from webhook_relay.services.readiness import ReadinessService
 from webhook_relay.settings import ApiSettings, ConfigurationError, load_settings
 
@@ -47,8 +52,10 @@ class RequestLogMiddleware:
             logger.info("%s %s %d %.1fms", scope["method"], route, status_code, duration_ms)
 
 
-def create_app(settings: ApiSettings) -> FastAPI:
+def create_app(settings: ApiSettings, clock: Clock | None = None) -> FastAPI:
+    clock = clock or SystemClock()
     engine = create_engine(settings)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -58,10 +65,19 @@ def create_app(settings: ApiSettings) -> FastAPI:
     app = FastAPI(title="webhook-relay", lifespan=lifespan)
     app.state.services = Services(
         readiness=ReadinessService(engine, settings.readiness_timeout_seconds),
+        api_keys=ApiKeyService(sessions, clock),
+        endpoints=EndpointService(
+            sessions,
+            clock,
+            SecretCipher(settings.encryption_key_bytes()),
+            settings.url_policy(),
+            settings.max_active_endpoints,
+        ),
     )
     app.add_middleware(RequestLogMiddleware)
     install_error_handlers(app)
     app.include_router(health.router)
+    app.include_router(endpoints.router)
     return app
 
 

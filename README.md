@@ -6,6 +6,9 @@ endpoints, with retries and replay.
 
 **Status: step 1 of 7. It cannot accept or deliver events yet.** What works today:
 
+- Creating customers and API keys, and revoking keys, from the command line
+- Registering and reading endpoints over HTTP. Each endpoint gets a signing secret, which is shown
+  once and stored encrypted.
 - Health and readiness checks
 
 The design, its trade-offs and the remaining steps are in [docs/PLAN.md](docs/PLAN.md).
@@ -27,6 +30,22 @@ has all of them.
    uv sync
    docker compose up --build --detach --wait api
    curl http://localhost:8000/readyz
+   ```
+
+3. Create a customer and an API key. The key is shown only once.
+
+   ```bash
+   uv run webhook-relay customers create --name "Example"
+   uv run webhook-relay api-keys create --customer cus_...
+   ```
+
+4. Register an endpoint. The response contains its signing secret, also only once.
+
+   ```bash
+   curl http://localhost:8000/v1/endpoints \
+     -H "Authorization: Bearer whr_..." \
+     -H "Content-Type: application/json" \
+     -d '{"url": "https://example.com/webhooks"}'
    ```
 
 The API is described at <http://localhost:8000/docs>. `docker compose down` stops everything and keeps

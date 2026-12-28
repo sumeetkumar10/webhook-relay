@@ -7,6 +7,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
 
+from webhook_relay.errors import EndpointLimitError, InvalidUrlError, NotFoundError
+
 
 def error_response(
     status_code: int, code: str, message: str, headers: dict[str, str] | None = None
@@ -27,6 +29,18 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(_: Request, error: RequestValidationError) -> JSONResponse:
         return error_response(422, "invalid_request", _describe(error))
+
+    @app.exception_handler(NotFoundError)
+    async def handle_not_found(_: Request, error: NotFoundError) -> JSONResponse:
+        return error_response(404, "not_found", str(error))
+
+    @app.exception_handler(InvalidUrlError)
+    async def handle_invalid_url(_: Request, error: InvalidUrlError) -> JSONResponse:
+        return error_response(400, "invalid_url", str(error))
+
+    @app.exception_handler(EndpointLimitError)
+    async def handle_endpoint_limit(_: Request, error: EndpointLimitError) -> JSONResponse:
+        return error_response(409, "endpoint_limit_reached", str(error))
 
     @app.exception_handler(Exception)
     async def handle_unexpected_error(_: Request, __: Exception) -> JSONResponse:

@@ -11,6 +11,7 @@ from webhook_relay.settings import (
     DatabaseSettings,
     load_settings,
 )
+from webhook_relay.url_policy import Receiver, UrlPolicy
 
 GOOD_KEY = base64.b64encode(bytes(range(32))).decode()
 
@@ -36,6 +37,18 @@ def test_valid_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     assert GOOD_KEY not in repr(settings)
 
 
+def test_endpoint_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    set_valid(monkeypatch)
+    policy = load_settings(ApiSettings).url_policy()
+    assert policy == UrlPolicy(frozenset({443}), frozenset())
+
+    monkeypatch.setenv("WEBHOOK_RELAY_ALLOWED_ENDPOINT_PORTS", "443, 8443")
+    monkeypatch.setenv("WEBHOOK_RELAY_RECEIVER_ALLOWLIST", "Receiver.test:8080,[::1]:9000")
+    policy = load_settings(ApiSettings).url_policy()
+    assert policy.allowed_ports == {443, 8443}
+    assert policy.receiver_allowlist == {Receiver("receiver.test", 8080), Receiver("[::1]", 9000)}
+
+
 def test_missing_settings_are_all_named() -> None:
     with pytest.raises(ConfigurationError) as caught:
         load_settings(ApiSettings)
@@ -54,6 +67,11 @@ def test_database_settings_do_not_need_the_encryption_key(monkeypatch: pytest.Mo
         ("DATABASE_PASSWORD", ""),
         ("DATABASE_PORT", "not-a-port-5x"),
         ("DATABASE_PORT", "70000"),
+        ("ALLOWED_ENDPOINT_PORTS", "443,https-port"),
+        ("ALLOWED_ENDPOINT_PORTS", "443,65536"),
+        ("RECEIVER_ALLOWLIST", "receiver-without-port"),
+        ("RECEIVER_ALLOWLIST", "http://receiver.test:8080"),
+        ("MAX_ACTIVE_ENDPOINTS", "0"),
         ("READINESS_TIMEOUT_SECONDS", "0"),
         ("ENCRYPTION_KEY", ""),
         ("ENCRYPTION_KEY", "not base64 at all!"),
