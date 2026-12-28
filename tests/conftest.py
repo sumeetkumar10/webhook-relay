@@ -1,0 +1,117 @@
+"""Shared fixtures. Tests use their own temporary database on the configured Postgres server."""
+
+import asyncio
+import base64
+import secrets
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
+
+import httpx
+import pytest
+from alembic import command
+from alembic.config import Config
+from fastapi import FastAPI
+from pydantic import Field
+from pydantic_settings import BaseSettings
+from sqlalchemy import text
+
+from webhook_relay.api.app import create_app
+from webhook_relay.database import DATABASE_ERRORS, create_engine
+from webhook_relay.settings import (
+    ApiSettings,
+    ConfigurationError,
+    DatabaseSettings,
+    load_settings,
+)
+
+PROJECT_ROOT = Path(__file__).parent.parent
+UNAVAILABLE: tuple[type[Exception], ...] = (ConfigurationError, *DATABASE_ERRORS)
+
+
+class CiSettings(BaseSettings):
+    # GitHub Actions sets CI=true. Missing Postgres is then a failure instead of a skip.
+    ci: bool = Field(default=False, validation_alias="CI")
+
+
+async def run_on_server(settings: DatabaseSettings, statement: str) -> None:
+    """Run a statement that cannot be part of a transaction, such as CREATE DATABASE."""
+    engine = create_engine(settings)
+    try:
+        async with engine.connect() as connection:
+            autocommit = await connection.execution_options(isolation_level="AUTOCOMMIT")
+            await autocommit.execute(text(statement))
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture(scope="session")
+def postgres_server() -> DatabaseSettings:
+    try:
+        settings = load_settings(DatabaseSettings)
+        asyncio.run(run_on_server(settings, "SELECT 1"))
+    except UNAVAILABLE as error:
+        message = f"Postgres is not available ({type(error).__name__}). See README.md."
+        if CiSettings().ci:
+            pytest.fail(message)
+        pytest.skip(message)
+    return settings
+
+
+@pytest.fixture(scope="session")
+def empty_database(postgres_server: DatabaseSettings) -> Iterator[DatabaseSettings]:
+    """A database without tables, for the migration tests."""
+    with _temporary_database(postgres_server) as settings:
+        yield settings
+
+
+@pytest.fixture(scope="session")
+def database(postgres_server: DatabaseSettings) -> Iterator[DatabaseSettings]:
+    """A migrated database shared by all tests. Each test creates its own customers."""
+    with _temporary_database(postgres_server) as settings:
+        command.upgrade(alembic_config(settings), "head")
+        yield settings
+
+
+@contextmanager
+def _temporary_database(server: DatabaseSettings) -> Iterator[DatabaseSettings]:
+    name = f"webhook_relay_test_{secrets.token_hex(6)}"
+    asyncio.run(run_on_server(server, f"CREATE DATABASE {name}"))
+    try:
+        yield server.model_copy(update={"database_name": name})
+    finally:
+        asyncio.run(run_on_server(server, f"DROP DATABASE {name} WITH (FORCE)"))
+
+
+def alembic_config(settings: DatabaseSettings) -> Config:
+    config = Config(PROJECT_ROOT / "alembic.ini")
+    config.attributes["database_settings"] = settings
+    return config
+
+
+def api_settings(database: DatabaseSettings, **overrides: object) -> ApiSettings:
+    """API settings with a new random encryption key, independent of the developer's .env."""
+    values: dict[str, object] = {
+        **database.model_dump(),
+        "encryption_key": base64.b64encode(secrets.token_bytes(32)).decode(),
+        **overrides,
+    }
+    return ApiSettings.model_validate(values)
+
+
+@asynccontextmanager
+async def running_client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
+    """A client for an app whose startup and shutdown really run."""
+    # Unexpected errors become responses, as they do behind uvicorn.
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=transport, base_url="http://test") as client,
+    ):
+        yield client
+
+
+@pytest.fixture
+async def client(database: DatabaseSettings) -> AsyncIterator[httpx.AsyncClient]:
+    async with running_client(create_app(api_settings(database))) as client:
+        yield client

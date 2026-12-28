@@ -1,0 +1,48 @@
+"""Turns errors into responses that never repeat what the client sent."""
+
+from http import HTTPStatus
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException
+
+
+def error_response(
+    status_code: int, code: str, message: str, headers: dict[str, str] | None = None
+) -> JSONResponse:
+    content = {"error": {"code": code, "message": message}}
+    return JSONResponse(content, status_code=status_code, headers=headers)
+
+
+def install_error_handlers(app: FastAPI) -> None:
+    @app.exception_handler(HTTPException)
+    async def handle_http_error(_: Request, error: HTTPException) -> JSONResponse:
+        phrase = HTTPStatus(error.status_code).phrase
+        headers = dict(error.headers) if error.headers else None
+        return error_response(
+            error.status_code, phrase.lower().replace(" ", "_"), phrase, headers=headers
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_validation_error(_: Request, error: RequestValidationError) -> JSONResponse:
+        return error_response(422, "invalid_request", _describe(error))
+
+    @app.exception_handler(Exception)
+    async def handle_unexpected_error(_: Request, __: Exception) -> JSONResponse:
+        # Starlette raises the error again after this response, and uvicorn logs it.
+        return error_response(500, "internal_error", "Internal server error")
+
+
+def _describe(error: RequestValidationError) -> str:
+    """Name the first problem without input values or field names that the client made up."""
+    problem = error.errors()[0]
+    kind = str(problem["type"])
+    location = problem["loc"]
+    if kind == "json_invalid":
+        return "The body is not valid JSON"
+    if kind == "extra_forbidden":
+        return "The body has an unknown field"
+    if len(location) == 2 and isinstance(location[1], str):
+        return f"Invalid value for '{location[1]}': {kind}"
+    return "The body must be a JSON object with content type application/json"

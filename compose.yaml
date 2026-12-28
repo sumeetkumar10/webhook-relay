@@ -1,0 +1,58 @@
+x-app: &app
+  build: .
+  image: webhook-relay:local
+
+x-database-settings: &database-settings
+  WEBHOOK_RELAY_DATABASE_HOST: postgres
+  WEBHOOK_RELAY_DATABASE_PORT: 5432
+  WEBHOOK_RELAY_DATABASE_NAME: ${WEBHOOK_RELAY_DATABASE_NAME:-webhook_relay}
+  WEBHOOK_RELAY_DATABASE_USER: ${WEBHOOK_RELAY_DATABASE_USER:-webhook_relay}
+  WEBHOOK_RELAY_DATABASE_PASSWORD: ${WEBHOOK_RELAY_DATABASE_PASSWORD:?set it in .env, see .env.example}
+
+services:
+  postgres:
+    image: postgres:18.7-bookworm@sha256:d010eedf02d9fddccef1645e12d6ea4154b2b412606e130bc2149740613fcbc0
+    environment:
+      POSTGRES_DB: ${WEBHOOK_RELAY_DATABASE_NAME:-webhook_relay}
+      POSTGRES_USER: ${WEBHOOK_RELAY_DATABASE_USER:-webhook_relay}
+      POSTGRES_PASSWORD: ${WEBHOOK_RELAY_DATABASE_PASSWORD:?set it in .env, see .env.example}
+    ports:
+      - "127.0.0.1:${WEBHOOK_RELAY_DATABASE_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      # Over TCP, because the temporary server during first setup listens only on a socket.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    <<: *app
+    command: ["alembic", "upgrade", "head"]
+    environment: *database-settings
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    environment:
+      <<: *database-settings
+      WEBHOOK_RELAY_ENCRYPTION_KEY: ${WEBHOOK_RELAY_ENCRYPTION_KEY:?set it in .env, see .env.example}
+      WEBHOOK_RELAY_READINESS_TIMEOUT_SECONDS: ${WEBHOOK_RELAY_READINESS_TIMEOUT_SECONDS:-2}
+      WEBHOOK_RELAY_SHUTDOWN_TIMEOUT_SECONDS: ${WEBHOOK_RELAY_SHUTDOWN_TIMEOUT_SECONDS:-5}
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      # Liveness only. /readyz reports the state of Postgres.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  postgres-data:

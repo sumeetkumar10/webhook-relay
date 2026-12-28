@@ -1,0 +1,9 @@
+# Only what the image needs, so that .env can never end up in it.
+*
+!LICENSE
+!alembic.ini
+!migrations
+!pyproject.toml
+!src
+!uv.lock
+**/__pycache__
