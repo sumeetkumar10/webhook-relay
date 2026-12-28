@@ -5,7 +5,9 @@ import base64
 import secrets
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
+from uuid import UUID
 
 import httpx
 import pytest
@@ -15,9 +17,13 @@ from fastapi import FastAPI
 from pydantic import Field
 from pydantic_settings import BaseSettings
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from webhook_relay.api.app import create_app
+from webhook_relay.clock import SystemClock
 from webhook_relay.database import DATABASE_ERRORS, create_engine
+from webhook_relay.services.api_keys import ApiKeyService
+from webhook_relay.services.customers import CustomerService
 from webhook_relay.settings import (
     ApiSettings,
     ConfigurationError,
@@ -115,3 +121,39 @@ async def running_client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
 async def client(database: DatabaseSettings) -> AsyncIterator[httpx.AsyncClient]:
     async with running_client(create_app(api_settings(database))) as client:
         yield client
+
+
+@pytest.fixture
+async def sessions(database: DatabaseSettings) -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    engine = create_engine(database)
+    yield async_sessionmaker(engine, expire_on_commit=False)
+    await engine.dispose()
+
+
+@dataclass(frozen=True)
+class TestCustomer:
+    __test__ = False
+
+    id: UUID
+    key_id: UUID
+    api_key: str = field(repr=False)
+
+    @property
+    def auth(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.api_key}"}
+
+
+async def create_customer(sessions: async_sessionmaker[AsyncSession]) -> TestCustomer:
+    customer_id = await CustomerService(sessions, SystemClock()).create("Test customer")
+    key = await ApiKeyService(sessions, SystemClock()).create(customer_id)
+    return TestCustomer(id=customer_id, key_id=key.id, api_key=key.plaintext)
+
+
+@pytest.fixture
+async def customer(sessions: async_sessionmaker[AsyncSession]) -> TestCustomer:
+    return await create_customer(sessions)
+
+
+@pytest.fixture
+async def other_customer(sessions: async_sessionmaker[AsyncSession]) -> TestCustomer:
+    return await create_customer(sessions)
