@@ -119,4 +119,32 @@ async def test_database_error_does_not_repeat_the_row(
     logged = logs.getvalue()
     assert "sqlalchemy.exc.IntegrityError" in logged
     assert "Traceback:" in logged
-    assert "row-marker" not in logged
+    assert "CheckViolationError (sqlstate 23514, constraint ck_endpoints_url_length)" in logged
+    # Neither the message, the detail nor the parameters.
+    for leaked in ("row-marker", "violates check", "Failing row"):
+        assert leaked not in logged
+    # SQLAlchemy's debug log, which only this test turns on, does show ids. The exception must not.
+    _, _, logged_exception = logged.partition("Exception in ASGI application")
+    assert "CheckViolationError" in logged_exception
+    assert str(customer.id) in str(caught.value)
+    assert str(customer.id) not in logged_exception
+
+
+def format_error(error: Exception) -> str:
+    return SafeFormatter().formatException((type(error), error, None))
+
+
+def test_postgres_error_without_a_constraint_logs_only_its_code() -> None:
+    class PostgresLikeError(Exception):
+        sqlstate = "42703"
+        constraint_name = None
+
+    assert format_error(PostgresLikeError("hidden")).endswith("PostgresLikeError (sqlstate 42703)")
+
+
+def test_unexpected_text_in_the_error_fields_is_not_logged() -> None:
+    class PostgresLikeError(Exception):
+        sqlstate = "hidden"
+        constraint_name = "hidden\nsecond line"
+
+    assert "hidden" not in format_error(PostgresLikeError("hidden"))
