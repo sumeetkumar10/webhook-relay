@@ -1,21 +1,15 @@
 import base64
-from datetime import UTC, datetime
 from uuid import uuid4
 
 import httpx
 import pytest
-from conftest import TestCustomer, api_settings, running_client
+from conftest import FixedClock, TestCustomer, api_settings, running_client
 
 from webhook_relay.api.app import create_app
 from webhook_relay.ids import IdPrefix, format_id
 from webhook_relay.settings import DatabaseSettings
 
 URL = "https://example.com/hook"
-
-
-class FixedClock:
-    def now(self) -> datetime:
-        return datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 
 async def register(

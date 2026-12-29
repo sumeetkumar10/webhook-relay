@@ -17,6 +17,7 @@ LIMIT = 300
 # Each route with a body of exactly this many bytes that it accepts.
 ROUTES: dict[str, Callable[[int], bytes]] = {
     "/v1/endpoints": lambda size: b'{"url": "https://example.com/"}'.ljust(size),
+    "/v1/events": lambda size: b'{"type": "test"}'.ljust(size),
 }
 
 pytestmark = pytest.mark.parametrize("path", ROUTES)

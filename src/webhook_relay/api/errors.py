@@ -11,6 +11,8 @@ from starlette.requests import ClientDisconnect
 from webhook_relay.errors import (
     DatabaseUnavailableError,
     EndpointLimitError,
+    IdempotencyKeyReusedError,
+    InvalidPayloadError,
     InvalidUrlError,
     NotFoundError,
     WebhookRelayError,
@@ -62,6 +64,14 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(InvalidUrlError)
     async def handle_invalid_url(_: Request, error: InvalidUrlError) -> JSONResponse:
         return error_response(400, "invalid_url", str(error))
+
+    @app.exception_handler(InvalidPayloadError)
+    async def handle_invalid_payload(_: Request, error: InvalidPayloadError) -> JSONResponse:
+        return error_response(400, "invalid_payload", str(error))
+
+    @app.exception_handler(IdempotencyKeyReusedError)
+    async def handle_reused_key(_: Request, error: IdempotencyKeyReusedError) -> JSONResponse:
+        return error_response(422, "idempotency_key_reused", str(error))
 
     @app.exception_handler(EndpointLimitError)
     async def handle_endpoint_limit(_: Request, error: EndpointLimitError) -> JSONResponse:

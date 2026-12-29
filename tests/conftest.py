@@ -3,9 +3,10 @@
 import asyncio
 import base64
 import secrets
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
@@ -17,12 +18,13 @@ from alembic.config import Config
 from fastapi import FastAPI
 from pydantic import Field
 from pydantic_settings import BaseSettings
-from sqlalchemy import text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from webhook_relay.api.app import create_app
 from webhook_relay.clock import SystemClock
 from webhook_relay.database import DATABASE_ERRORS, Database, create_engine
+from webhook_relay.models import Delivery, Endpoint, Event
 from webhook_relay.services.api_keys import ApiKeyService
 from webhook_relay.services.customers import CustomerService
 from webhook_relay.settings import (
@@ -157,6 +159,50 @@ class TestCustomer:
     @property
     def auth(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.api_key}"}
+
+
+class FixedClock:
+    def now(self) -> datetime:
+        return datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+
+
+async def register_endpoint(client: httpx.AsyncClient, customer: TestCustomer) -> str:
+    body = {"url": "https://example.com/hook"}
+    response = await client.post("/v1/endpoints", json=body, headers=customer.auth)
+    endpoint_id: str = response.json()["id"]
+    return endpoint_id
+
+
+async def disable_endpoints(
+    sessions: async_sessionmaker[AsyncSession], customer: TestCustomer
+) -> None:
+    """Disable all of them in the table, because the API cannot do it before step 4."""
+    async with sessions.begin() as session:
+        await session.execute(
+            update(Endpoint).where(Endpoint.customer_id == customer.id).values(status="disabled")
+        )
+
+
+async def send_event(
+    client: httpx.AsyncClient, customer: TestCustomer, key: str, payload: bytes = b"{}"
+) -> httpx.Response:
+    headers = {**customer.auth, "Idempotency-Key": key, "Content-Type": "application/json"}
+    return await client.post("/v1/events", content=payload, headers=headers)
+
+
+async def stored_events(
+    sessions: async_sessionmaker[AsyncSession], customer: TestCustomer
+) -> Sequence[Event]:
+    async with sessions() as session:
+        return (await session.scalars(select(Event).where(Event.customer_id == customer.id))).all()
+
+
+async def count_deliveries(
+    sessions: async_sessionmaker[AsyncSession], customer: TestCustomer
+) -> int:
+    query = select(func.count()).where(Delivery.customer_id == customer.id)
+    async with sessions() as session:
+        return (await session.scalars(query)).one()
 
 
 async def create_customer(sessions: async_sessionmaker[AsyncSession]) -> TestCustomer:

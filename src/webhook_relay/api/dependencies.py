@@ -13,6 +13,7 @@ from webhook_relay.api.body import BodyLimits, read_body, with_body
 from webhook_relay.api.errors import error_response
 from webhook_relay.services.api_keys import ApiKeyService
 from webhook_relay.services.endpoints import EndpointService
+from webhook_relay.services.events import EventService
 from webhook_relay.services.readiness import ReadinessService
 
 
@@ -22,6 +23,7 @@ class Services:
     readiness: ReadinessService
     api_keys: ApiKeyService
     endpoints: EndpointService
+    events: EventService
 
 
 def get_services(request: Request) -> Services:

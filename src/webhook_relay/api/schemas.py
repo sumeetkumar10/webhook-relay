@@ -32,6 +32,24 @@ class EndpointListResponse(BaseModel):
     endpoints: list[EndpointResponse]
 
 
+class EventAcceptedResponse(BaseModel):
+    id: str
+    created_at: datetime
+    delivery_count: int
+
+
+class DeliveryResponse(BaseModel):
+    id: str
+    endpoint_id: str
+    status: Literal["pending"]
+    next_attempt_at: datetime
+    created_at: datetime
+
+
+class EventResponse(EventAcceptedResponse):
+    deliveries: list[DeliveryResponse]
+
+
 class ErrorDetail(BaseModel):
     code: str
     message: str
