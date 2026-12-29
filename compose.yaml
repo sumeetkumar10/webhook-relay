@@ -11,7 +11,7 @@ x-database-settings: &database-settings
 
 services:
   postgres:
-    image: postgres:18.7-bookworm@sha256:d010eedf02d9fddccef1645e12d6ea4154b2b412606e130bc2149740613fcbc0
+    image: postgres:19.0-bookworm@sha256:4883da92f5782327992f60b6ce96c4f20040c73bad8486cf8c40f9ed4c0b578b
     environment:
       POSTGRES_DB: ${WEBHOOK_RELAY_DATABASE_NAME:-webhook_relay}
       POSTGRES_USER: ${WEBHOOK_RELAY_DATABASE_USER:-webhook_relay}
