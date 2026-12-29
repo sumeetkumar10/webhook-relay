@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from webhook_relay.api import endpoints, health
+from webhook_relay.api.body import BodyLimits, CloseUnreadBodyMiddleware
 from webhook_relay.api.dependencies import Services
 from webhook_relay.api.errors import install_error_handlers
 from webhook_relay.clock import Clock, SystemClock
@@ -66,6 +67,7 @@ def create_app(settings: ApiSettings, clock: Clock | None = None) -> FastAPI:
 
     app = FastAPI(title="webhook-relay", lifespan=lifespan)
     app.state.services = Services(
+        body_limits=BodyLimits(settings.max_payload_bytes, settings.body_timeout_seconds),
         readiness=ReadinessService(engine, settings.readiness_timeout_seconds),
         api_keys=ApiKeyService(database, clock),
         endpoints=EndpointService(
@@ -76,6 +78,7 @@ def create_app(settings: ApiSettings, clock: Clock | None = None) -> FastAPI:
             settings.max_active_endpoints,
         ),
     )
+    app.add_middleware(CloseUnreadBodyMiddleware)
     app.add_middleware(RequestLogMiddleware)
     install_error_handlers(app)
     app.include_router(health.router)

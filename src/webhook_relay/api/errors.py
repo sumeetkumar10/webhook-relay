@@ -6,13 +6,24 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException
+from starlette.requests import ClientDisconnect
 
 from webhook_relay.errors import (
     DatabaseUnavailableError,
     EndpointLimitError,
     InvalidUrlError,
     NotFoundError,
+    WebhookRelayError,
 )
+
+
+class RequestError(WebhookRelayError):
+    """The API refuses a request before it reaches a service. The message is safe to show."""
+
+    def __init__(self, status_code: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
 
 
 def error_response(
@@ -34,6 +45,15 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(_: Request, error: RequestValidationError) -> JSONResponse:
         return error_response(422, "invalid_request", _describe(error))
+
+    @app.exception_handler(RequestError)
+    async def handle_request_error(_: Request, error: RequestError) -> JSONResponse:
+        return error_response(error.status_code, error.code, str(error))
+
+    @app.exception_handler(ClientDisconnect)
+    async def handle_disconnect(_: Request, __: ClientDisconnect) -> JSONResponse:
+        # Nobody receives this. It keeps an everyday event from being logged as a server error.
+        return error_response(400, "client_disconnected", "The client closed the connection")
 
     @app.exception_handler(NotFoundError)
     async def handle_not_found(_: Request, error: NotFoundError) -> JSONResponse:
