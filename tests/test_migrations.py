@@ -1,17 +1,17 @@
 import asyncio
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
-from conftest import TestCustomer, alembic_config
+from conftest import TestCustomer, alembic_config, create_customer, temporary_database
 from sqlalchemy import Connection, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from webhook_relay.database import create_engine
-from webhook_relay.models import ApiKey, Base, Customer, Endpoint
+from webhook_relay.models import ApiKey, Base, Customer, Delivery, Endpoint, Event
 from webhook_relay.settings import DatabaseSettings
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -69,11 +69,12 @@ async def insert_endpoint(
     *,
     url: str = "https://example.com",
     status: str = "active",
-) -> None:
+) -> UUID:
+    endpoint_id = uuid4()
     async with sessions.begin() as session:
         session.add(
             Endpoint(
-                id=uuid4(),
+                id=endpoint_id,
                 customer_id=owner.id,
                 url=url,
                 status=status,
@@ -81,6 +82,50 @@ async def insert_endpoint(
                 secret_key_id="unused",
                 created_at=NOW,
                 updated_at=NOW,
+            )
+        )
+    return endpoint_id
+
+
+async def insert_event(
+    sessions: async_sessionmaker[AsyncSession],
+    customer_id: UUID,
+    *,
+    key: str = "key",
+    sha256: bytes = b"h" * 32,
+) -> UUID:
+    event_id = uuid4()
+    async with sessions.begin() as session:
+        session.add(
+            Event(
+                id=event_id,
+                customer_id=customer_id,
+                idempotency_key=key,
+                payload=b"{}",
+                payload_sha256=sha256,
+                created_at=NOW,
+            )
+        )
+    return event_id
+
+
+async def insert_delivery(
+    sessions: async_sessionmaker[AsyncSession],
+    customer_id: UUID,
+    event_id: UUID,
+    endpoint_id: UUID,
+    status: str = "pending",
+) -> None:
+    async with sessions.begin() as session:
+        session.add(
+            Delivery(
+                id=uuid4(),
+                customer_id=customer_id,
+                event_id=event_id,
+                endpoint_id=endpoint_id,
+                status=status,
+                next_attempt_at=NOW,
+                created_at=NOW,
             )
         )
 
@@ -117,3 +162,97 @@ async def test_active_endpoint_index_is_partial(
     async with sessions() as session:
         definition = (await session.execute(text(query))).scalar_one()
     assert "(customer_id) WHERE (status = 'active'::text)" in definition
+
+
+async def test_event_constraints(
+    sessions: async_sessionmaker[AsyncSession],
+    customer: TestCustomer,
+    other_customer: TestCustomer,
+) -> None:
+    await insert_event(sessions, customer.id, key="k" * 255)
+    await insert_event(sessions, other_customer.id, key="k" * 255)
+    with pytest.raises(IntegrityError, match="uq_events_customer_id_idempotency_key"):
+        await insert_event(sessions, customer.id, key="k" * 255)
+    for key in ("", "k" * 256):
+        with pytest.raises(IntegrityError, match="ck_events_idempotency_key_length"):
+            await insert_event(sessions, customer.id, key=key)
+    with pytest.raises(IntegrityError, match="ck_events_payload_sha256_length"):
+        await insert_event(sessions, customer.id, sha256=b"h" * 31)
+    with pytest.raises(IntegrityError, match="fk_events_customers"):
+        await insert_event(sessions, uuid4())
+
+
+async def test_delivery_constraints(
+    sessions: async_sessionmaker[AsyncSession], customer: TestCustomer
+) -> None:
+    event = await insert_event(sessions, customer.id)
+    endpoint = await insert_endpoint(sessions, customer)
+    with pytest.raises(IntegrityError, match="ck_deliveries_status"):
+        await insert_delivery(sessions, customer.id, event, endpoint, status="succeeded")
+    await insert_delivery(sessions, customer.id, event, endpoint)
+    with pytest.raises(IntegrityError, match="uq_deliveries_event_id_endpoint_id"):
+        await insert_delivery(sessions, customer.id, event, endpoint)
+
+
+async def test_delivery_cannot_join_two_customers(
+    sessions: async_sessionmaker[AsyncSession], customer: TestCustomer
+) -> None:
+    other = await create_customer(sessions)
+    event = await insert_event(sessions, customer.id)
+    endpoint = await insert_endpoint(sessions, customer)
+    other_event = await insert_event(sessions, other.id)
+    other_endpoint = await insert_endpoint(sessions, other)
+    with pytest.raises(IntegrityError, match="fk_deliveries_endpoints"):
+        await insert_delivery(sessions, customer.id, event, other_endpoint)
+    with pytest.raises(IntegrityError, match="fk_deliveries_events"):
+        await insert_delivery(sessions, customer.id, other_event, endpoint)
+
+
+def test_events_migration_keeps_existing_data(postgres_server: DatabaseSettings) -> None:
+    """Up and down on a database that already holds customers, keys and endpoints."""
+    with temporary_database(postgres_server) as settings:
+        config = alembic_config(settings)
+        command.upgrade(config, "0001")
+        asyncio.run(fill_step_1_tables(settings))
+        before = asyncio.run(step_1_rows(settings))
+        assert [len(rows) for rows in before] == [1, 1, 2]
+        command.upgrade(config, "0002")
+        assert asyncio.run(step_1_rows(settings)) == before
+        asyncio.run(fill_step_2_tables(settings))
+        command.downgrade(config, "0001")
+        assert asyncio.run(step_1_rows(settings)) == before
+        assert not {"events", "deliveries"} & table_names(settings)
+        command.upgrade(config, "0002")
+        assert asyncio.run(step_1_rows(settings)) == before
+
+
+async def fill_step_1_tables(settings: DatabaseSettings) -> None:
+    engine = create_engine(settings)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    customer = await create_customer(sessions)
+    await insert_endpoint(sessions, customer)
+    await insert_endpoint(sessions, customer, status="disabled")
+    await engine.dispose()
+
+
+async def fill_step_2_tables(settings: DatabaseSettings) -> None:
+    engine = create_engine(settings)
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    async with sessions() as session:
+        customer_id, endpoint_id = (
+            await session.execute(text("SELECT customer_id, id FROM endpoints LIMIT 1"))
+        ).one()
+    event_id = await insert_event(sessions, customer_id)
+    await insert_delivery(sessions, customer_id, event_id, endpoint_id)
+    await engine.dispose()
+
+
+async def step_1_rows(settings: DatabaseSettings) -> list[list[str]]:
+    engine = create_engine(settings)
+    async with engine.connect() as connection:
+        rows = [
+            list(await connection.scalars(text(f"SELECT t::text FROM {table} t ORDER BY id")))
+            for table in ("customers", "api_keys", "endpoints")
+        ]
+    await engine.dispose()
+    return rows

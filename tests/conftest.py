@@ -67,20 +67,20 @@ def postgres_server() -> DatabaseSettings:
 @pytest.fixture(scope="session")
 def empty_database(postgres_server: DatabaseSettings) -> Iterator[DatabaseSettings]:
     """A database without tables, for the migration tests."""
-    with _temporary_database(postgres_server) as settings:
+    with temporary_database(postgres_server) as settings:
         yield settings
 
 
 @pytest.fixture(scope="session")
 def database(postgres_server: DatabaseSettings) -> Iterator[DatabaseSettings]:
     """A migrated database shared by all tests. Each test creates its own customers."""
-    with _temporary_database(postgres_server) as settings:
+    with temporary_database(postgres_server) as settings:
         command.upgrade(alembic_config(settings), "head")
         yield settings
 
 
 @contextmanager
-def _temporary_database(server: DatabaseSettings) -> Iterator[DatabaseSettings]:
+def temporary_database(server: DatabaseSettings) -> Iterator[DatabaseSettings]:
     name = f"webhook_relay_test_{secrets.token_hex(6)}"
     asyncio.run(run_on_server(server, f"CREATE DATABASE {name}"))
     try:
