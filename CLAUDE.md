@@ -7,7 +7,7 @@ replay of failed deliveries and in-flight limits. It is a public portfolio proje
 The design, build order and acceptance criteria are in [docs/PLAN.md](docs/PLAN.md). Read the
 relevant section before changing behaviour. If code and plan disagree, stop and ask.
 
-**Status:** planning. No code exists yet.
+**Status:** step 1 (skeleton) is built. Steps 2 to 7 are not.
 
 ## Stack
 
@@ -16,12 +16,12 @@ relevant section before changing behaviour. If code and plan disagree, stop and 
 - Later steps: Prometheus, Grafana, Locust (step 6), Kafka in KRaft mode, single node (step 7)
 - Dev machine: 2-core GitHub Codespace, so keep containers and test runs small
 
-## Commands (planned, none of these work until step 1 is merged)
+## Commands
 
 ```bash
 uv sync                          # install dependencies
-docker compose up -d             # start Postgres and the services
-uv run alembic upgrade head      # apply migrations
+docker compose up -d --build     # start Postgres, run migrations, start the API (needs .env)
+uv run alembic upgrade head      # apply migrations by hand
 uv run webhook-relay --help      # CLI: create customers and API keys
 uv run ruff check .
 uv run ruff format --check .

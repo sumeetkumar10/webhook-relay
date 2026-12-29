@@ -1,0 +1,68 @@
+[project]
+name = "webhook-relay"
+version = "0.1.0"
+description = "Reliable webhook delivery service"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = "==3.12.*"
+dependencies = [
+    "alembic>=1.20.1",
+    "asyncpg>=0.32.0",
+    "cryptography>=51.0.1",
+    "fastapi>=0.168.3",
+    "idna>=3.22",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
+    "sqlalchemy[asyncio]>=2.0.59,<2.1",
+    "uvicorn>=0.58.0",
+]
+
+[project.scripts]
+webhook-relay = "webhook_relay.cli:main"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.29.0",
+    "mypy>=2.5.0",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.8",
+]
+
+[build-system]
+requires = ["uv_build==0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv]
+# Only lock releases that are at least 7 days old, transitive packages included.
+exclude-newer = "7 days"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "ANN", "ASYNC", "PT", "RUF", "SIM", "TID"]
+# Tests use look-alike characters on purpose.
+per-file-ignores = { "tests/test_url_policy.py" = ["RUF001"] }
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"os.environ".msg = "Read configuration through webhook_relay.settings."
+"os.getenv".msg = "Read configuration through webhook_relay.settings."
+
+[tool.mypy]
+strict = true
+files = ["src", "tests", "migrations"]
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+# asyncpg has no type information. Only database.py imports it, for its error classes.
+module = "asyncpg"
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers --strict-config"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["error"]
