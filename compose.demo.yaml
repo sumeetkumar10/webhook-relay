@@ -1,0 +1,28 @@
+# Adds a local receiver for the demo in README.md. Used only when it is named with -f, so the
+# defaults in compose.yaml stay strict: https only, public addresses only, port 443 only.
+
+x-allow-receiver: &allow-receiver
+  WEBHOOK_RELAY_RECEIVER_ALLOWLIST: receiver:8080
+
+services:
+  api:
+    environment: *allow-receiver
+
+  worker:
+    environment: *allow-receiver
+
+  receiver:
+    image: webhook-relay:local
+    # The image has only Python in common with the receiver, which is not part of it.
+    command: ["python", "-I", "/receiver.py", "--host", "0.0.0.0", "--delay", "${RECEIVER_DELAY:-0}"]
+    environment:
+      RECEIVER_SECRET: ${RECEIVER_SECRET:-}
+    volumes:
+      - ./examples/receiver.py:/receiver.py:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      interval: 1s
+      timeout: 3s
+      retries: 20
+    # Python ignores SIGTERM as the first process of a container.
+    init: true

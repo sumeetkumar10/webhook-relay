@@ -1,0 +1,327 @@
+"""SQL for claiming deliveries and for everything that ends a claim.
+
+Written by hand, because the plans matter here. The status is always part of the text and never a
+parameter: with a parameter, Postgres may choose a plan that cannot use the partial indexes.
+
+These are the only queries that are not limited to one customer. Locks are taken in the order
+customer, endpoint, delivery.
+"""
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import BigInteger, DateTime, Text, TextClause, bindparam, text
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.types import TypeEngine
+
+SWEEP_BATCH = 100
+
+
+@dataclass(frozen=True)
+class LockedEndpoint:
+    id: UUID
+    url: str = field(repr=False)
+    secret_ciphertext: bytes = field(repr=False)
+    secret_key_id: str
+
+
+@dataclass(frozen=True)
+class ClaimedRow:
+    id: UUID
+    event_id: UUID
+    fence: int
+    attempt_number: int
+    payload: bytes = field(repr=False)
+
+
+@dataclass(frozen=True)
+class Claim:
+    """Names one claim of one delivery. Every write after it must match the fence."""
+
+    delivery_id: UUID
+    fence: int
+    attempt_number: int
+
+
+@dataclass(frozen=True)
+class Reclaimed:
+    delivery_id: UUID
+    status: str
+
+
+def _sql(statement: str) -> TextClause:
+    """Give parameters the types of their columns, because the driver would guess wrong ones."""
+    clause = text(statement)
+    # Any, because each column type stands for another Python type.
+    types: dict[str, TypeEngine[Any]] = {
+        "now": DateTime(timezone=True),
+        "lease_expires_at": DateTime(timezone=True),
+        "retry_at": DateTime(timezone=True),
+        "fence": BigInteger(),
+        "failure_reason": Text(),
+        "error_type": Text(),
+    }
+    names = clause.compile().params
+    return clause.bindparams(*(bindparam(name, type_=types[name]) for name in names & types.keys()))
+
+
+# LATERAL with LIMIT makes Postgres look once into the index for each active endpoint. With a plain
+# EXISTS it reads all pending deliveries, which gets slower as the backlog grows.
+LOCK_NEXT_CUSTOMER = _sql("""
+    SELECT c.id FROM customers c
+    WHERE EXISTS (
+        SELECT 1 FROM endpoints e
+        CROSS JOIN LATERAL (
+            SELECT 1 FROM deliveries d
+            WHERE d.endpoint_id = e.id AND d.status = 'pending' AND d.next_attempt_at <= :now
+            LIMIT 1
+        ) due
+        WHERE e.customer_id = c.id AND e.status = 'active' AND e.secret_key_id = :key_id
+    )
+    ORDER BY c.last_claimed_at ASC NULLS FIRST, c.id ASC
+    LIMIT 1
+    FOR NO KEY UPDATE OF c SKIP LOCKED
+""")
+
+LOCK_NEXT_ENDPOINT = _sql("""
+    SELECT e.id, e.url, e.secret_ciphertext, e.secret_key_id FROM endpoints e
+    WHERE e.customer_id = :customer_id AND e.status = 'active' AND e.secret_key_id = :key_id
+        AND EXISTS (
+            SELECT 1 FROM deliveries d
+            WHERE d.endpoint_id = e.id AND d.status = 'pending' AND d.next_attempt_at <= :now
+        )
+    ORDER BY e.last_claimed_at ASC NULLS FIRST, e.id ASC
+    LIMIT 1
+    FOR NO KEY UPDATE OF e SKIP LOCKED
+""")
+
+CLAIM_DUE = _sql("""
+    WITH due AS MATERIALIZED (
+        SELECT id FROM deliveries
+        WHERE endpoint_id = :endpoint_id AND status = 'pending' AND next_attempt_at <= :now
+        ORDER BY next_attempt_at
+        LIMIT :limit
+        FOR UPDATE SKIP LOCKED
+    )
+    UPDATE deliveries d
+    SET status = 'in_flight', fence = d.fence + 1,
+        lease_owner = :worker_id, lease_expires_at = :lease_expires_at,
+        attempts_total = d.attempts_total + 1, attempts_in_budget = d.attempts_in_budget + 1,
+        updated_at = :now
+    FROM due, events ev
+    WHERE d.id = due.id AND ev.id = d.event_id
+    RETURNING d.id, d.event_id, d.fence, d.attempts_total, ev.payload
+""")
+
+START_ATTEMPT = _sql("""
+    INSERT INTO attempts (id, delivery_id, attempt_number, outcome, started_at)
+    VALUES (gen_random_uuid(), :delivery_id, :attempt_number, 'in_progress', :now)
+""")
+
+FINISH_DELIVERY = _sql("""
+    UPDATE deliveries
+    SET status = :status, failure_reason = :failure_reason,
+        next_attempt_at = NULL, lease_owner = NULL, lease_expires_at = NULL,
+        completed_at = :now, updated_at = :now
+    WHERE id = :delivery_id AND status = 'in_flight' AND fence = :fence
+    RETURNING id
+""")
+
+FINISH_ATTEMPT = _sql("""
+    UPDATE attempts
+    SET outcome = :outcome, status_code = :status_code, error_type = :error_type,
+        duration_ms = :duration_ms, finished_at = :now
+    WHERE delivery_id = :delivery_id AND attempt_number = :attempt_number
+        AND outcome = 'in_progress'
+""")
+
+RELEASE_DELIVERY = _sql("""
+    UPDATE deliveries
+    SET status = 'pending', fence = fence + 1, lease_owner = NULL, lease_expires_at = NULL,
+        attempts_total = attempts_total - 1, attempts_in_budget = attempts_in_budget - 1,
+        updated_at = :now
+    WHERE id = :delivery_id AND status = 'in_flight' AND fence = :fence
+    RETURNING id
+""")
+
+REMOVE_ATTEMPT = _sql("""
+    DELETE FROM attempts
+    WHERE delivery_id = :delivery_id AND attempt_number = :attempt_number
+        AND outcome = 'in_progress'
+""")
+
+RECLAIM_EXPIRED = _sql("""
+    WITH expired AS MATERIALIZED (
+        SELECT id FROM deliveries
+        WHERE status = 'in_flight' AND lease_expires_at <= :now
+        ORDER BY lease_expires_at
+        LIMIT :limit
+        FOR UPDATE SKIP LOCKED
+    ),
+    reclaimed AS (
+        UPDATE deliveries d
+        SET fence = d.fence + 1, lease_owner = NULL, lease_expires_at = NULL, updated_at = :now,
+            status = CASE WHEN d.attempts_in_budget < :max_attempts
+                THEN 'pending' ELSE 'failed' END,
+            next_attempt_at = CASE WHEN d.attempts_in_budget < :max_attempts
+                THEN :retry_at END,
+            failure_reason = CASE WHEN d.attempts_in_budget < :max_attempts
+                THEN NULL ELSE 'attempts_exhausted' END,
+            completed_at = CASE WHEN d.attempts_in_budget < :max_attempts
+                THEN NULL ELSE :now END
+        FROM expired
+        WHERE d.id = expired.id
+        RETURNING d.id, d.attempts_total, d.status
+    )
+    UPDATE attempts a
+    SET outcome = 'crashed', error_type = 'worker_crash', finished_at = :now
+    FROM reclaimed r
+    WHERE a.delivery_id = r.id AND a.attempt_number = r.attempts_total
+        AND a.outcome = 'in_progress'
+    RETURNING r.id, r.status
+""")
+
+COUNT_ENDPOINTS_WITH_OTHER_KEY = _sql("""
+    SELECT count(*) FROM endpoints e
+    WHERE e.status = 'active' AND e.secret_key_id <> :key_id
+        AND EXISTS (
+            SELECT 1 FROM deliveries d
+            WHERE d.endpoint_id = e.id AND d.status = 'pending' AND d.next_attempt_at <= :now
+        )
+""")
+
+
+async def lock_next_customer(session: AsyncSession, key_id: str, now: datetime) -> UUID | None:
+    """Lock the customer whose turn it is, skipping those that another worker has locked."""
+    found: UUID | None = await session.scalar(LOCK_NEXT_CUSTOMER, {"key_id": key_id, "now": now})
+    return found
+
+
+async def lock_next_endpoint(
+    session: AsyncSession, customer_id: UUID, key_id: str, now: datetime
+) -> LockedEndpoint | None:
+    parameters = {"customer_id": customer_id, "key_id": key_id, "now": now}
+    row = (await session.execute(LOCK_NEXT_ENDPOINT, parameters)).one_or_none()
+    return LockedEndpoint(*row) if row else None
+
+
+async def claim_due(
+    session: AsyncSession,
+    endpoint_id: UUID,
+    *,
+    limit: int,
+    worker_id: UUID,
+    now: datetime,
+    lease_expires_at: datetime,
+) -> list[ClaimedRow]:
+    """Claim the oldest due deliveries of a locked endpoint and start an attempt for each."""
+    result = await session.execute(
+        CLAIM_DUE,
+        {
+            "endpoint_id": endpoint_id,
+            "limit": limit,
+            "worker_id": worker_id,
+            "now": now,
+            "lease_expires_at": lease_expires_at,
+        },
+    )
+    claimed = [ClaimedRow(*row) for row in result]
+    if claimed:
+        await session.execute(
+            START_ATTEMPT,
+            [
+                {"delivery_id": row.id, "attempt_number": row.attempt_number, "now": now}
+                for row in claimed
+            ],
+        )
+    return claimed
+
+
+async def pass_turn(
+    session: AsyncSession, customer_id: UUID, endpoint_id: UUID | None, now: datetime
+) -> None:
+    """Send the locked customer, and the endpoint if one was locked, to the back of the queue."""
+    if endpoint_id is not None:
+        await session.execute(
+            _sql("UPDATE endpoints SET last_claimed_at = :now WHERE id = :id"),
+            {"now": now, "id": endpoint_id},
+        )
+    await session.execute(
+        _sql("UPDATE customers SET last_claimed_at = :now WHERE id = :id"),
+        {"now": now, "id": customer_id},
+    )
+
+
+async def finish(
+    session: AsyncSession,
+    claim: Claim,
+    *,
+    failure_reason: str | None,
+    status_code: int | None,
+    error_type: str | None,
+    duration_ms: int,
+    now: datetime,
+) -> bool:
+    """Record the result of an attempt. Returns False if the claim is no longer the current one."""
+    status = "succeeded" if failure_reason is None else "failed"
+    written = await session.scalar(
+        FINISH_DELIVERY,
+        {
+            "delivery_id": claim.delivery_id,
+            "fence": claim.fence,
+            "status": status,
+            "failure_reason": failure_reason,
+            "now": now,
+        },
+    )
+    if written is None:
+        return False
+    await session.execute(
+        FINISH_ATTEMPT,
+        {
+            "delivery_id": claim.delivery_id,
+            "attempt_number": claim.attempt_number,
+            "outcome": status,
+            "status_code": status_code,
+            "error_type": error_type,
+            "duration_ms": duration_ms,
+            "now": now,
+        },
+    )
+    return True
+
+
+async def release(session: AsyncSession, claim: Claim, now: datetime) -> bool:
+    """Undo a claim that sent nothing. Returns False if it is no longer the current one."""
+    written = await session.scalar(
+        RELEASE_DELIVERY, {"delivery_id": claim.delivery_id, "fence": claim.fence, "now": now}
+    )
+    if written is None:
+        return False
+    await session.execute(
+        REMOVE_ATTEMPT, {"delivery_id": claim.delivery_id, "attempt_number": claim.attempt_number}
+    )
+    return True
+
+
+async def reclaim_expired(
+    session: AsyncSession, *, max_attempts: int, now: datetime, retry_at: datetime
+) -> Sequence[Reclaimed]:
+    """End one batch of claims whose lease has expired."""
+    parameters = {
+        "limit": SWEEP_BATCH,
+        "max_attempts": max_attempts,
+        "now": now,
+        "retry_at": retry_at,
+    }
+    return [Reclaimed(*row) for row in await session.execute(RECLAIM_EXPIRED, parameters)]
+
+
+async def count_endpoints_with_other_key(session: AsyncSession, key_id: str, now: datetime) -> int:
+    """Active endpoints with due deliveries whose secret was encrypted with another key."""
+    parameters = {"key_id": key_id, "now": now}
+    count: int = (await session.scalars(COUNT_ENDPOINTS_WITH_OTHER_KEY, parameters)).one()
+    return count

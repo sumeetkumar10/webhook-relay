@@ -1,6 +1,6 @@
 # webhook-relay: design and build plan
 
-**Status:** steps 1 and 2 are built. Steps 3 to 7 are not.
+**Status:** steps 1 to 3 are built. Steps 4 to 7 are not.
 
 ## Contents
 
@@ -54,7 +54,7 @@ alternatives and cost, and every performance claim comes from a repeatable test.
 | Guarantee | Limit |
 |---|---|
 | An event answered with `202` is not lost. | Holds as long as Postgres storage survives. v1 has one Postgres node and no replica, so losing its disk loses events. Postgres must run with `fsync` and `synchronous_commit` on. |
-| Each delivery is attempted until it succeeds, reaches a final failure or its endpoint is disabled. | Final failures stay visible and can be replayed. |
+| Each delivery is attempted until it succeeds, reaches a final failure or its endpoint is disabled. | Final failures stay visible and can be replayed. A delivery waits while no worker has the encryption key of its endpoint. |
 | Delivery is at least once. | Duplicates happen, for example when a worker crashes after the receiver answered. Receivers must dedupe on `webhook-id`. |
 | No ordering. | A retried event can arrive after a newer one. |
 | In-flight limits hold across all workers. | They count claims recorded in Postgres. If a worker process is frozen for longer than its lease, its old request can briefly overlap with a new one. |
@@ -170,13 +170,13 @@ number formatting. The bytes sent would then differ from the bytes the customer 
 | `id` | Primary key |
 | `customer_id`, `event_id`, `endpoint_id` | Composite foreign keys `(customer_id, event_id)` and `(customer_id, endpoint_id)`, so a delivery can never join two customers |
 | `status` | `pending`, `in_flight`, `succeeded`, `failed`; step 7 adds `queued` |
-| `next_attempt_at` | When the delivery is due. Null exactly when the status is final (`succeeded` or `failed`). |
+| `next_attempt_at` | When the delivery is due. While `in_flight`, still the time when it became due. Null exactly when the status is final (`succeeded` or `failed`). |
 | `fence` | `bigint`, starts at 0, goes up at every handover and never goes down |
 | `lease_owner`, `lease_expires_at` | Set exactly when `in_flight` |
 | `dispatch_deadline` | Set exactly when `queued`. Added in step 7. |
 | `attempts_total` | Numbers the attempts over the delivery's whole life |
 | `attempts_in_budget` | Counts towards the maximum. Replay resets it to 0. |
-| `failure_reason` | Set exactly when `failed`: `attempts_exhausted`, `gone` or `endpoint_disabled` |
+| `failure_reason` | Set exactly when `failed`: `attempts_exhausted`, `secret_error`, `gone` or `endpoint_disabled` |
 | `created_at`, `updated_at`, `completed_at` | |
 
 Constraint: `UNIQUE (event_id, endpoint_id)`. The "exactly when" rules above are `CHECK`
@@ -207,7 +207,7 @@ Step 7 rebuilds the two in-flight count indexes so that they also cover `queued`
 | `outcome` | `in_progress`, `succeeded`, `failed` or `crashed` |
 | `status_code` | Null if no response arrived |
 | `duration_ms` | Null while in progress and for crashed attempts |
-| `error_type` | For example `http_status`, `timeout`, `dns_error`, `connect_error`, `tls_error`, `blocked_address`, `blocked_port`, `worker_crash` |
+| `error_type` | For example `http_status`, `timeout`, `dns_error`, `connect_error`, `tls_error`, `connection_lost`, `invalid_response`, `blocked_address`, `blocked_port`, `blocked_scheme`, `secret_error`, `worker_crash` |
 | `started_at`, `finished_at` | |
 
 The response body is never stored. It could contain a receiver's private data, and it would turn
@@ -421,6 +421,7 @@ stateDiagram-v2
 | `in_flight` | `failed` | Lease expired, no attempts left | Fence +1, attempt `crashed`, `attempts_exhausted` | 3 |
 | `in_flight` | `pending` | Failed, attempts left | Attempt `failed`, next due time | 4 |
 | `in_flight` | `failed` | Failed, no attempts left | Attempt `failed`, `attempts_exhausted` | 3 |
+| `in_flight` | `failed` | Secret cannot be decrypted | Attempt `failed`, `secret_error` | 3 |
 | `in_flight` | `failed` | `410 Gone` | Attempt `failed`, `gone` | 4 |
 | `pending` | `failed` | Endpoint disabled | Fence +1, `endpoint_disabled` | 4 |
 | `failed` | `pending` | Replay, single or bulk; endpoint must be active | Fence +1, budget counter reset to 0, due immediately | 4 |
@@ -580,8 +581,17 @@ after it commits.
   without `NULLS FIRST` a new customer or endpoint could wait forever behind busy ones. The `id` is
   a stable tie-breaker when several are null or equal.
 - **Lease.** The claim commits before the HTTP request, so no transaction is open while sending.
-  The total request timeout plus a margin for writing the result must be shorter than the lease.
-  This is checked at startup.
+  The lease starts when the claim starts, so a slow claim uses up part of it. The database timeout,
+  the total request timeout and the time limit for writing the result must together be shorter than
+  the lease. This is checked at startup. A worker also checks before each request that enough of the
+  lease is left, and otherwise releases the delivery.
+- **Encryption key.** A worker claims only for endpoints whose `secret_key_id` matches its own key.
+  Deliveries of other endpoints stay `pending` and use no attempt. They wait until a worker with the
+  right key runs, however long that takes. Workers log a warning with the number of such endpoints, at
+  most once every 5 minutes. Without this rule, a worker with a wrong key would turn the whole backlog
+  into `failed`.
+- **Connections.** A worker uses at most 5 database connections, whatever its number of send slots: one
+  for claiming, one for sweeping and three for storing results. A slot holds none while it sends.
 - **Losing a lease.** The sweeper returns expired leases to the queue and raises the fence. The old
   worker's result then matches no row and is dropped. If the lease has expired but nobody has
   reclaimed it yet, the result is still accepted, because it is the newest one.
@@ -605,6 +615,12 @@ stop grace period must be longer than the request timeout plus the result margin
 default of 10 seconds is too short. If the process is killed anyway, the lease covers it. A
 dispatcher that gets `SIGTERM` stops picking deliveries, finishes publishing and exits.
 
+**Errors inside a worker.** An unexpected error in one delivery is logged and affects no other delivery.
+Its lease expires and the attempt counts as crashed. Errors in the claim loop and the sweep loop are
+logged and the loop goes on after a pause. If one of the loops ends anyway, the worker stops as on
+`SIGTERM` and exits with an error, and Docker Compose starts it again. A worker that looks alive but no
+longer claims or sweeps would be worse.
+
 - **Alternatives.** Holding the row lock during the HTTP request is simpler, but ties up a database
   connection per request and blocks vacuum. "Oldest due first" over all deliveries is simpler, but
   a capped endpoint's backlog would hide healthy endpoints.
@@ -624,6 +640,9 @@ dispatcher that gets `SIGTERM` stops picking deliveries, finishes publishing and
   encryption key later.
 - **API keys.** Long random strings stored as SHA-256. Slow password hashes protect guessable
   passwords. They add nothing for a random 256-bit key and would slow down every request.
+- **Damaged secrets.** If a secret has the right key id but cannot be decrypted, nothing is sent and the
+  delivery becomes `failed` with `secret_error` at once. It is never retried, because it cannot repair
+  itself. An operator fixes the cause and replays the delivery.
 - **Reason.** Receivers can verify with existing libraries. A database leak alone reveals no usable
   key or secret.
 - **Alternatives.** Our own signature format: more work for receivers. Asymmetric signatures: also
@@ -646,12 +665,17 @@ SSRF-safe client:
 5. ignores proxy environment variables and follows no redirects (a `3xx` is a failure);
 6. applies one total deadline from DNS to the end of the response, because httpx itself has only
    per-phase timeouts;
-7. asks for an uncompressed response, reads at most a fixed number of bytes and throws them away.
+7. asks for an uncompressed response. After the status has arrived, it reads the body for at most 1 more
+   second, never past the total deadline, and stops after a fixed number of bytes. It throws the body
+   away and closes the connection.
 
 - **What counts as public.** Globally routable unicast addresses only. Loopback, private,
   link-local (including cloud metadata addresses), carrier-grade NAT, multicast, reserved and
-  unspecified addresses are rejected. IPv4 addresses embedded in IPv6 (IPv4-mapped, NAT64, 6to4)
-  are unwrapped and checked too. Our own table of test addresses covers this, so that a change in
+  unspecified addresses are rejected. So are `192.0.0.0/24`, `2001::/23`, `3fff::/20`, `5f00::/16` and
+  `168.63.129.16`, an Azure platform address that looks public. IPv4 addresses embedded in IPv6 as
+  IPv4-mapped or NAT64 addresses are unwrapped and checked too. 6to4, Teredo and IPv4-compatible
+  addresses are always rejected. An address must pass our own list and Python's `is_global`, which
+  alone accepts some of these. Our own table of test addresses covers this, so that a change in
   Python's `ipaddress` module cannot weaken it unnoticed.
 - **Ports.** Only port 443 is allowed by default. The list of allowed ports is a setting. The port is
   checked at registration, so the customer gets an error at once, and again on every attempt,
@@ -659,10 +683,12 @@ SSRF-safe client:
   ports of someone else's host and read from the error types and durations which ones are open.
 - **Where the address is fixed.** In the connection layer below httpx, not by rewriting the URL to
   an IP address. With rewritten URLs a connection pool groups connections by IP address, so a
-  connection verified for one hostname could be reused for another.
+  connection verified for one hostname could be reused for another. httpcore has a public interface for
+  this, a network backend, and a test fails if it is no longer used.
 - **No connection reuse in v1.** Every attempt resolves and checks again.
 - **The status decides.** Once response headers arrive, the status code sets the outcome. A body
-  that is too long or too slow does not turn a `2xx` into a failure.
+  that is too long or too slow does not turn a `2xx` into a failure. Reading on for a moment only lets
+  the receiver finish normally. The limit of 1 second keeps a slow body from occupying a send slot.
 - **Blocked addresses and ports** count as failed attempts (`blocked_address`, `blocked_port`) and
   are retried like others, because a wrong DNS record or setting may be fixed. No connection is
   opened.
@@ -680,8 +706,8 @@ SSRF-safe client:
 
 ### 7.9 Retries, final failure and replay
 
-- **Rule.** `2xx` is success. Everything else is retried until the maximum number of attempts, then
-  marked `failed`.
+- **Rule.** `2xx` is success. Everything else except `secret_error` is retried until the maximum number
+  of attempts, then marked `failed`.
 - **Backoff.** After attempt *n* of the current budget: `min(max, base × factor^(n-1))`, plus random
   jitter on top. With the defaults below that is 10 attempts over about 55 hours before jitter.
 - **`410 Gone`** fails the delivery at once.
@@ -753,6 +779,9 @@ These are starting values chosen by reasoning, not measurements. All are configu
 | Active endpoints per customer | 20 | Limits fan-out in the accept transaction |
 | Database timeout, per API transaction | 5 s | Long compared with any query here; a request has at most two transactions |
 | Total request timeout | 15 s | Lower end of the spec's 15 to 30 s |
+| Connection timeout, per address | 5 s | Leaves time to try another address |
+| Reading the body after the status (not configurable) | 1 s | The outcome is already known |
+| Time limit for storing a result | 10 s | Survives a short outage of Postgres and ends before the lease |
 | Lease | 45 s | Request timeout plus a wide margin for the result |
 | Shutdown grace period | 30 s | Longer than timeout plus margin |
 | Maximum attempts | 10 | With the backoff below, spans more than two days, as the spec recommends |
@@ -760,6 +789,9 @@ These are starting values chosen by reasoning, not measurements. All are configu
 | Jitter | 0 to 20% added | Never earlier than the plain backoff |
 | `Retry-After` limit | 24 h | Equals the longest backoff with full jitter |
 | Claim batch | 10 | Keeps the transaction short |
+| Poll interval | 0.5 s, plus or minus half | Only when nothing is due |
+| Sweep interval | 5 s | Short compared with the lease |
+| Delay after a crashed attempt | 10 s | Until step 4 adds the backoff |
 | Send slots per worker | 50 | More than twice the customer limit |
 | In-flight limit per endpoint / customer | 5 / 20 | Two full customers cannot fill one worker |
 | Dispatch deadline (step 7) | 60 s | Long compared with the expected wait in Kafka |
@@ -781,7 +813,10 @@ same `webhook-id` twice.
 | Worker | After the claim, before sending | Delivery stays `in_flight` | Lease expires, attempt `crashed`, retried with backoff or `failed` if it was the last | No |
 | Worker | While sending, or before the result commits | Outcome unknown | Same as above | Yes |
 | Worker | Frozen longer than its lease | Another worker takes over; the late result fails the fence check | None needed | Yes |
-| Worker | `SIGTERM` | Releases unsent work, finishes started requests | None needed | No |
+| Worker | `SIGTERM` | Releases unsent work, finishes started requests | None needed. If Postgres is also down, the lease expires. | Only if a result could not be written |
+| Worker | One of its loops ends unexpectedly | Same as `SIGTERM`, then exits with an error | Docker Compose starts it again | Only if a result could not be written |
+| Worker | Has another encryption key than the endpoint | Delivery stays `pending`, no attempt is used, a warning is logged | A worker with the right key claims it | No |
+| Worker | Cannot decrypt a damaged secret | Not sent, delivery `failed` with `secret_error` | An operator fixes the cause and replays | No |
 | Sweeper | At any point | Its batch rolls back | The next run, in any worker, repeats it | No |
 | Dispatcher | Before the `queued` commit | Delivery stays `pending` | Next dispatcher run | No |
 | Dispatcher | After the commit, before publishing | Delivery is `queued` without a message | Dispatch deadline passes, back to `pending`, new fence | No |
@@ -970,6 +1005,8 @@ Postgres.
   accepted during the disable does not stay `pending`; replay works after enabling, and gets `409`
   before
 - `GET /v1/endpoints` stays bounded for a customer with many disabled endpoints
+- A delivery that failed with `secret_error` is not retried, and a replay delivers it once the secret is
+  repaired
 - Two concurrent replays of one delivery: one succeeds, the other gets `409`
 - Bulk replay: more deliveries than one batch and than one call; correct count and `has_more`;
   filter by each failure reason; unknown reason gets `400`; other endpoints and other customers are

@@ -5,7 +5,8 @@ This checks only the text of a URL. Addresses are checked at delivery time, see 
 
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import StrEnum
 from ipaddress import AddressValueError, IPv4Address, IPv6Address
 
 import idna
@@ -31,44 +32,76 @@ class Receiver:
     port: int
 
 
+class Refusal(StrEnum):
+    """Why the policy does not allow a well-formed URL."""
+
+    SCHEME = "scheme"
+    PORT = "port"
+
+
+@dataclass(frozen=True)
+class ParsedUrl:
+    """A well-formed http or https URL in its normal form. Nothing here says it is allowed."""
+
+    url: str = field(repr=False)
+    scheme: str
+    host: str
+    # The port in the URL, or the default of its scheme.
+    port: int
+
+
 @dataclass(frozen=True)
 class UrlPolicy:
     allowed_ports: frozenset[int]
     receiver_allowlist: frozenset[Receiver]
 
     def normalise(self, url: str) -> str:
-        """Return the URL in the form to store, or raise InvalidUrlError.
-
-        Scheme and host change to their normal form. Port, path and query stay as they were sent.
-        """
-        _check_length(url)
-        if any(_is_forbidden(character) for character in url):
-            raise InvalidUrlError("The URL contains whitespace, control characters or backslashes")
-        if "#" in url:
-            raise InvalidUrlError("The URL must not have a fragment")
-        parts = _URL.fullmatch(url)
-        if parts is None:
-            raise InvalidUrlError("The URL must start with https:// and a host")
-        scheme, authority, path_and_query = parts[1].lower(), parts[2], parts[3]
-        if scheme not in DEFAULT_PORTS:
-            raise InvalidUrlError("The URL must use https")
-        if "@" in authority:
-            raise InvalidUrlError("The URL must not contain credentials")
-        if not path_and_query.isascii():
-            raise InvalidUrlError("Characters outside ASCII must be percent-encoded")
-
-        host, port = _split_authority(authority)
-        effective_port = port or DEFAULT_PORTS[scheme]
-        if Receiver(host, effective_port) not in self.receiver_allowlist:
-            if scheme != "https":
+        """Return the URL in the form to store, or raise InvalidUrlError."""
+        parsed = parse_url(url)
+        match self.refusal(parsed):
+            case Refusal.SCHEME:
                 raise InvalidUrlError("The URL must use https")
-            if effective_port not in self.allowed_ports:
+            case Refusal.PORT:
                 raise InvalidUrlError("The port of the URL is not allowed")
+        return parsed.url
 
-        normalised = f"{scheme}://{host}{f':{port}' if port else ''}{path_and_query}"
-        # Checked again, because an international host name can get longer.
-        _check_length(normalised)
-        return normalised
+    def is_test_receiver(self, parsed: ParsedUrl) -> bool:
+        return Receiver(parsed.host, parsed.port) in self.receiver_allowlist
+
+    def refusal(self, parsed: ParsedUrl) -> Refusal | None:
+        """Checked at registration and again at every attempt, because settings can change."""
+        if self.is_test_receiver(parsed):
+            return None
+        if parsed.scheme != "https":
+            return Refusal.SCHEME
+        return None if parsed.port in self.allowed_ports else Refusal.PORT
+
+
+def parse_url(url: str) -> ParsedUrl:
+    """Bring a URL into its normal form, or raise InvalidUrlError.
+
+    Scheme and host change to their normal form. Port, path and query stay as they were sent.
+    """
+    _check_length(url)
+    if any(_is_forbidden(character) for character in url):
+        raise InvalidUrlError("The URL contains whitespace, control characters or backslashes")
+    if "#" in url:
+        raise InvalidUrlError("The URL must not have a fragment")
+    parts = _URL.fullmatch(url)
+    if parts is None:
+        raise InvalidUrlError("The URL must start with https:// and a host")
+    scheme, authority, path_and_query = parts[1].lower(), parts[2], parts[3]
+    if scheme not in DEFAULT_PORTS:
+        raise InvalidUrlError("The URL must use https")
+    if "@" in authority:
+        raise InvalidUrlError("The URL must not contain credentials")
+    if not path_and_query.isascii():
+        raise InvalidUrlError("Characters outside ASCII must be percent-encoded")
+    host, port = _split_authority(authority)
+    normalised = f"{scheme}://{host}{f':{port}' if port else ''}{path_and_query}"
+    # Checked again, because an international host name can get longer.
+    _check_length(normalised)
+    return ParsedUrl(normalised, scheme, host, port or DEFAULT_PORTS[scheme])
 
 
 def parse_receiver(text: str) -> Receiver:

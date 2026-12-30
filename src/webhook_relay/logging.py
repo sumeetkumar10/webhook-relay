@@ -68,5 +68,8 @@ def configure_logging() -> None:
         logger = logging.getLogger(name)
         logger.handlers = []
         logger.propagate = True
+    # httpx logs every full URL at INFO, and the URL of an endpoint can contain a token.
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
     # Uvicorn's access log has full paths and query strings. RequestLogMiddleware replaces it.
     logging.getLogger("uvicorn.access").disabled = True

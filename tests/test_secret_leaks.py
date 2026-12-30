@@ -7,13 +7,17 @@ from collections.abc import Iterator
 
 import pytest
 from conftest import TestCustomer, api_settings, running_client, send_event
-from sqlalchemy import text
+from queue_world import queue_world
+from receivers import answer, running_receiver
+from sqlalchemy import text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from worker_world import running_worker, until_status, worker_settings
 
 from webhook_relay.api.app import create_app
-from webhook_relay.logging import SafeFormatter
-from webhook_relay.models import Base
+from webhook_relay.clock import SystemClock
+from webhook_relay.logging import SafeFormatter, configure_logging
+from webhook_relay.models import Base, Endpoint
 from webhook_relay.settings import DatabaseSettings
 from webhook_relay.url_policy import UrlPolicy
 
@@ -178,3 +182,61 @@ def test_unexpected_text_in_the_error_fields_is_not_logged() -> None:
         constraint_name = "hidden\nsecond line"
 
     assert "hidden" not in format_error(PostgresLikeError("hidden"))
+
+
+async def test_worker_leaks_nothing(own_database: DatabaseSettings, logs: io.StringIO) -> None:
+    """A success, a failure, a damaged secret and an unexpected error, at our real log levels."""
+    configured = [logging.getLogger(name) for name in ("httpx", "httpcore")]
+    for logger in configured:
+        logger.disabled = False
+        # Everything below WARNING would show URLs and headers. configure_logging turns it off.
+        logger.setLevel(logging.WARNING)
+    payload = b'{"card": "payload-marker"}'
+    async with (
+        queue_world(own_database, SystemClock()) as world,
+        running_receiver(answer(200)) as receiver,
+        running_receiver(answer(500)) as broken,
+    ):
+        customer_id = await world.customer()
+        ids = []
+        for port in (receiver.port, broken.port, receiver.port):
+            endpoint_id = await world.endpoint(
+                customer_id, f"http://127.0.0.1:{port}/url-marker?token=url-marker"
+            )
+            ids += await world.deliveries(endpoint_id, payload=payload)
+        async with world.sessions.begin() as session:
+            await session.execute(
+                update(Endpoint).where(Endpoint.id == endpoint_id).values(secret_ciphertext=b"bad")
+            )
+        settings = worker_settings(own_database, world, receiver.port, broken.port)
+        async with running_worker(settings):
+            await until_status(world, ids[0], "succeeded")
+            await until_status(world, ids[1], "failed")
+            await until_status(world, ids[2], "failed")
+    logged = "\n".join(
+        line for line in logs.getvalue().splitlines() if not line.startswith("sqlalchemy")
+    )
+    assert "attempt 1: succeeded, status 200" in logged
+    assert "attempt 1: http_status, status 500" in logged
+    assert "the signing secret cannot be decrypted" in logged
+    signature = receiver.requests[0].headers["webhook-signature"]
+    secret_values = [signature.removeprefix("v1,"), settings.encryption_key.get_secret_value()]
+    for secret in world.secrets.values():
+        secret_values += [secret.hex(), base64.b64encode(secret).decode()]
+    for value in ("payload-marker", b"payload-marker".hex(), "url-marker", *secret_values):
+        assert value not in logged
+        assert value not in repr(settings)
+
+
+def test_http_libraries_do_not_log_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    root = logging.getLogger()
+    # Put everything back that configure_logging changes.
+    monkeypatch.setattr(root, "handlers", root.handlers)
+    monkeypatch.setattr(root, "level", root.level)
+    for name in ("httpx", "httpcore", "uvicorn", "uvicorn.error", "uvicorn.access"):
+        logger = logging.getLogger(name)
+        for attribute in ("level", "handlers", "propagate", "disabled"):
+            monkeypatch.setattr(logger, attribute, getattr(logger, attribute))
+    configure_logging()
+    for name in ("httpx", "httpcore.connection", "httpcore.http11"):
+        assert not logging.getLogger(name).isEnabledFor(logging.INFO)

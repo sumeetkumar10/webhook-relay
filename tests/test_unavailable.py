@@ -32,6 +32,7 @@ async def test_postgres_down() -> None:
             await client.get("/v1/endpoints", headers=headers),
             await client.get(f"/v1/endpoints/ep_{'0' * 32}", headers=headers),
             await client.post("/v1/endpoints", json=BODY, headers=headers),
+            await client.get(f"/v1/deliveries/dlv_{'0' * 32}", headers=headers),
         ):
             assert (response.status_code, response.json()) == (503, UNAVAILABLE)
         # Without a key there is nothing to look up.

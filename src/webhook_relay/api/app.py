@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from webhook_relay.api import endpoints, events, health
+from webhook_relay.api import deliveries, endpoints, events, health
 from webhook_relay.api.body import BodyLimits, CloseUnreadBodyMiddleware
 from webhook_relay.api.dependencies import Services
 from webhook_relay.api.errors import install_error_handlers
@@ -19,6 +19,7 @@ from webhook_relay.crypto import SecretCipher
 from webhook_relay.database import Database, close_engine, create_engine
 from webhook_relay.logging import configure_logging
 from webhook_relay.services.api_keys import ApiKeyService
+from webhook_relay.services.deliveries import DeliveryService
 from webhook_relay.services.endpoints import EndpointService
 from webhook_relay.services.events import EventService
 from webhook_relay.services.readiness import ReadinessService
@@ -79,6 +80,7 @@ def create_app(settings: ApiSettings, clock: Clock | None = None) -> FastAPI:
             settings.max_active_endpoints,
         ),
         events=EventService(database, clock),
+        deliveries=DeliveryService(database),
     )
     app.add_middleware(CloseUnreadBodyMiddleware)
     app.add_middleware(RequestLogMiddleware)
@@ -86,6 +88,7 @@ def create_app(settings: ApiSettings, clock: Clock | None = None) -> FastAPI:
     app.include_router(health.router)
     app.include_router(endpoints.router)
     app.include_router(events.router)
+    app.include_router(deliveries.router)
     return app
 
 

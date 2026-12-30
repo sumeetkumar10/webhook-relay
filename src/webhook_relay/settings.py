@@ -2,9 +2,11 @@
 
 import base64
 import binascii
-from typing import Annotated
+import ssl
+from pathlib import Path
+from typing import Annotated, Self
 
-from pydantic import Field, SecretStr, ValidationError, field_validator
+from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from webhook_relay.url_policy import Receiver, UrlPolicy, parse_receiver
@@ -12,6 +14,10 @@ from webhook_relay.url_policy import Receiver, UrlPolicy, parse_receiver
 ENV_PREFIX = "WEBHOOK_RELAY_"
 ENCRYPTION_KEY_BYTES = 32
 
+# For closing the database connections of a worker.
+CLOSE_SECONDS = 2.0
+
+type Seconds = Annotated[float, Field(gt=0, le=60)]
 type Port = Annotated[int, Field(ge=1, le=65535)]
 
 
@@ -37,21 +43,15 @@ class DatabaseSettings(BaseSettings):
     database_password: Annotated[SecretStr, Field(min_length=1)]
 
 
-class ApiSettings(DatabaseSettings):
-    """What the API needs on top of the database settings."""
+class ServiceSettings(DatabaseSettings):
+    """What the API and the worker both need. They must agree on these."""
 
     encryption_key: SecretStr
     # Both lists are comma-separated in the environment.
     allowed_endpoint_ports: Annotated[frozenset[Port], NoDecode] = frozenset({443})
     receiver_allowlist: Annotated[frozenset[Receiver], NoDecode] = frozenset()
-    max_active_endpoints: Annotated[int, Field(ge=1, le=1000)] = 20
-    # Both apply to every request body, not only to events.
-    max_payload_bytes: Annotated[int, Field(ge=1, le=1024 * 1024)] = 256 * 1024
-    body_timeout_seconds: Annotated[float, Field(gt=0, le=60)] = 10.0
-    # For one transaction. A request has at most two: the API key check, then its own work.
-    database_timeout_seconds: Annotated[float, Field(gt=0, le=60)] = 5.0
-    readiness_timeout_seconds: Annotated[float, Field(gt=0, le=60)] = 2.0
-    shutdown_timeout_seconds: Annotated[float, Field(gt=0, le=60)] = 5.0
+    # For one transaction. An API request has at most two: the API key check, then its own work.
+    database_timeout_seconds: Seconds = 5.0
 
     @field_validator("encryption_key")
     @classmethod
@@ -78,6 +78,78 @@ class ApiSettings(DatabaseSettings):
         return decode_encryption_key(self.encryption_key)
 
 
+class ApiSettings(ServiceSettings):
+    max_active_endpoints: Annotated[int, Field(ge=1, le=1000)] = 20
+    # Both apply to every request body, not only to events.
+    max_payload_bytes: Annotated[int, Field(ge=1, le=1024 * 1024)] = 256 * 1024
+    body_timeout_seconds: Seconds = 10.0
+    readiness_timeout_seconds: Seconds = 2.0
+    shutdown_timeout_seconds: Seconds = 5.0
+
+
+class WorkerSettings(ServiceSettings):
+    """See PLAN.md section 7.6 for how the time limits fit together."""
+
+    # An extra authority for receivers on the allowlist only. For tests.
+    receiver_ca_file: Path | None = None
+    # From the DNS lookup to the end of the response.
+    request_timeout_seconds: Seconds = 15.0
+    # For each address of a receiver.
+    connect_timeout_seconds: Seconds = 5.0
+    max_response_bytes: Annotated[int, Field(ge=1, le=1024 * 1024)] = 64 * 1024
+    # For storing a result or giving back a delivery, all tries together.
+    result_timeout_seconds: Seconds = 10.0
+    lease_seconds: Annotated[float, Field(gt=0, le=3600)] = 45.0
+    # How long Docker waits after SIGTERM. compose.yaml uses the same variable.
+    shutdown_grace_seconds: Annotated[float, Field(gt=0, le=600)] = 30.0
+    send_slots: Annotated[int, Field(ge=1, le=1000)] = 50
+    claim_batch_size: Annotated[int, Field(ge=1, le=100)] = 10
+    poll_interval_seconds: Seconds = 0.5
+    sweep_interval_seconds: Seconds = 5.0
+    # Until step 4, only attempts that crashed are repeated.
+    max_attempts: Annotated[int, Field(ge=1, le=100)] = 10
+    crash_retry_delay_seconds: Annotated[float, Field(ge=0, le=3600)] = 10.0
+
+    @field_validator("receiver_ca_file")
+    @classmethod
+    def _check_ca_file(cls, value: Path | None) -> Path | None:
+        if value is not None:
+            try:
+                ssl.create_default_context(cafile=value)
+            except (OSError, ValueError):  # ssl.SSLError is an OSError
+                raise ValueError("must be a readable file with certificates in PEM form") from None
+        return value
+
+    @model_validator(mode="after")
+    def _check_times(self) -> Self:
+        needed = (
+            self.database_timeout_seconds
+            + self.request_timeout_seconds
+            + self.result_timeout_seconds
+        )
+        if needed >= self.lease_seconds:
+            raise ValueError(
+                "LEASE_SECONDS must be longer than DATABASE_TIMEOUT_SECONDS,"
+                " REQUEST_TIMEOUT_SECONDS and RESULT_TIMEOUT_SECONDS together"
+            )
+        if self.shutdown_seconds() >= self.shutdown_grace_seconds:
+            raise ValueError(
+                "SHUTDOWN_GRACE_SECONDS must be longer than RESULT_TIMEOUT_SECONDS, plus the longer"
+                " one of REQUEST_TIMEOUT_SECONDS and DATABASE_TIMEOUT_SECONDS, plus"
+                f" {CLOSE_SECONDS} for closing connections"
+            )
+        if self.connect_timeout_seconds > self.request_timeout_seconds:
+            raise ValueError(
+                "CONNECT_TIMEOUT_SECONDS must not be longer than REQUEST_TIMEOUT_SECONDS"
+            )
+        return self
+
+    def shutdown_seconds(self) -> float:
+        """The longest time that a clean shutdown can take."""
+        started = max(self.request_timeout_seconds, self.database_timeout_seconds)
+        return started + self.result_timeout_seconds + CLOSE_SECONDS
+
+
 def _split(value: str) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
@@ -98,7 +170,10 @@ def load_settings[SettingsT: BaseSettings](settings_type: type[SettingsT]) -> Se
         return settings_type()
     except ValidationError as error:
         problems = [
+            # An error about several settings has no location. Its message names them.
             f"  {ENV_PREFIX}{str(item['loc'][0]).upper()}: {item['msg']}"
+            if item["loc"]
+            else f"  {item['msg']}"
             for item in error.errors(include_input=False, include_context=False, include_url=False)
         ]
     raise ConfigurationError("Invalid configuration:\n" + "\n".join(problems))

@@ -21,6 +21,7 @@ async def fan_out(session: AsyncSession, customer_id: UUID, event_id: UUID, now:
         literal("pending"),
         due,
         due,
+        due,
     ).where(Endpoint.customer_id == customer_id, Endpoint.status == "active")
     query = (
         insert(Delivery)
@@ -33,6 +34,7 @@ async def fan_out(session: AsyncSession, customer_id: UUID, event_id: UUID, now:
                 Delivery.status,
                 Delivery.next_attempt_at,
                 Delivery.created_at,
+                Delivery.updated_at,
             ],
             active_endpoints,
         )
@@ -50,3 +52,8 @@ async def list_for_event(
         .order_by(Delivery.id)
     )
     return (await session.scalars(query)).all()
+
+
+async def find(session: AsyncSession, customer_id: UUID, delivery_id: UUID) -> Delivery | None:
+    query = select(Delivery).where(Delivery.customer_id == customer_id, Delivery.id == delivery_id)
+    return (await session.scalars(query)).one_or_none()

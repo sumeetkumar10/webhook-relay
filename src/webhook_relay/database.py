@@ -36,7 +36,8 @@ UNAVAILABLE_SQLSTATES = frozenset({"53300", "57P01", "57P02", "57P03"})
 logger = logging.getLogger(__name__)
 
 
-def create_engine(settings: DatabaseSettings) -> AsyncEngine:
+def create_engine(settings: DatabaseSettings, max_connections: int | None = None) -> AsyncEngine:
+    """Without a maximum, SQLAlchemy keeps up to 5 connections and opens up to 10 more."""
     url = URL.create(
         "postgresql+asyncpg",
         username=settings.database_user,
@@ -45,8 +46,10 @@ def create_engine(settings: DatabaseSettings) -> AsyncEngine:
         port=settings.database_port,
         database=settings.database_name,
     )
+    pool = {} if max_connections is None else {"pool_size": max_connections, "max_overflow": 0}
     return create_async_engine(
         url,
+        **pool,
         hide_parameters=True,
         pool_pre_ping=True,
         connect_args={"timeout": CONNECT_TIMEOUT_SECONDS},

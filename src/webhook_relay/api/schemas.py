@@ -41,9 +41,30 @@ class EventAcceptedResponse(BaseModel):
 class DeliveryResponse(BaseModel):
     id: str
     endpoint_id: str
-    status: Literal["pending"]
-    next_attempt_at: datetime
+    status: Literal["pending", "in_flight", "succeeded", "failed"]
+    # Null when the status is final. In flight, it is still the time when it became due.
+    next_attempt_at: datetime | None
     created_at: datetime
+
+
+class AttemptResponse(BaseModel):
+    number: int
+    outcome: Literal["in_progress", "succeeded", "failed", "crashed"]
+    status_code: int | None
+    error_type: str | None
+    duration_ms: int | None
+    started_at: datetime
+    finished_at: datetime | None
+
+
+class DeliveryDetailsResponse(DeliveryResponse):
+    event_id: str
+    failure_reason: (
+        Literal["attempts_exhausted", "secret_error", "gone", "endpoint_disabled"] | None
+    )
+    updated_at: datetime
+    completed_at: datetime | None
+    attempts: list[AttemptResponse]
 
 
 class EventResponse(EventAcceptedResponse):
