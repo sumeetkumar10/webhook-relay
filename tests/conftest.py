@@ -82,10 +82,29 @@ def database(postgres_server: DatabaseSettings) -> Iterator[DatabaseSettings]:
         yield settings
 
 
+@pytest.fixture(scope="session")
+def template_database(postgres_server: DatabaseSettings) -> Iterator[DatabaseSettings]:
+    """A migrated database that no test connects to, so that it can be copied quickly."""
+    with temporary_database(postgres_server) as settings:
+        command.upgrade(alembic_config(settings), "head")
+        yield settings
+
+
+@pytest.fixture
+def own_database(
+    postgres_server: DatabaseSettings, template_database: DatabaseSettings
+) -> Iterator[DatabaseSettings]:
+    """An empty migrated database for one test. Workers would claim deliveries of other tests."""
+    with temporary_database(postgres_server, template_database.database_name) as settings:
+        yield settings
+
+
 @contextmanager
-def temporary_database(server: DatabaseSettings) -> Iterator[DatabaseSettings]:
+def temporary_database(
+    server: DatabaseSettings, template: str = "template1"
+) -> Iterator[DatabaseSettings]:
     name = f"webhook_relay_test_{secrets.token_hex(6)}"
-    asyncio.run(run_on_server(server, f"CREATE DATABASE {name}"))
+    asyncio.run(run_on_server(server, f"CREATE DATABASE {name} TEMPLATE {template}"))
     try:
         yield server.model_copy(update={"database_name": name})
     finally:

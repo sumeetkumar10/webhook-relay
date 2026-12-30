@@ -1,0 +1,150 @@
+"""The transactions of a worker: claim, record, release and sweep. See PLAN.md section 7.6."""
+
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from uuid import UUID
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from webhook_relay.clock import Clock
+from webhook_relay.crypto import EncryptedSecret
+from webhook_relay.database import Database
+from webhook_relay.models import ErrorType
+from webhook_relay.repositories import queue
+from webhook_relay.repositories.queue import Claim, Reclaimed
+
+
+@dataclass(frozen=True)
+class ClaimedDelivery:
+    """All that a worker needs for one attempt, so that it sends without a database connection."""
+
+    claim: Claim
+    event_id: UUID
+    endpoint_id: UUID
+    url: str = field(repr=False)
+    secret: EncryptedSecret = field(repr=False)
+    payload: bytes = field(repr=False)
+    lease_expires_at: datetime
+
+
+class DeliveryQueue:
+    def __init__(
+        self,
+        database: Database,
+        clock: Clock,
+        *,
+        worker_id: UUID,
+        key_id: str,
+        lease_seconds: float,
+        max_attempts: int,
+        crash_retry_delay_seconds: float,
+    ) -> None:
+        self._database = database
+        self._clock = clock
+        self._worker_id = worker_id
+        self._key_id = key_id
+        self._lease = timedelta(seconds=lease_seconds)
+        self._max_attempts = max_attempts
+        self._crash_retry_delay = timedelta(seconds=crash_retry_delay_seconds)
+
+    async def claim(self, limit: int) -> Sequence[ClaimedDelivery] | None:
+        """Claim up to this many due deliveries of the endpoint whose turn it is.
+
+        Returns None if nothing is due, or everything due is locked by other workers. An empty list
+        means that another worker was faster. The turn has passed on, so it is worth trying again.
+        """
+        # Read before the transaction starts. If it is slow, the lease gets shorter, never longer.
+        now = self._clock.now()
+        lease_expires_at = now + self._lease
+
+        async def work(session: AsyncSession) -> Sequence[ClaimedDelivery] | None:
+            customer_id = await queue.lock_next_customer(session, self._key_id, now)
+            if customer_id is None:
+                return None
+            # Each step is a separate statement, so that it sees what was committed before the lock.
+            endpoint = await queue.lock_next_endpoint(session, customer_id, self._key_id, now)
+            claimed = []
+            if endpoint is not None:
+                claimed = await queue.claim_due(
+                    session,
+                    endpoint.id,
+                    limit=limit,
+                    worker_id=self._worker_id,
+                    now=now,
+                    lease_expires_at=lease_expires_at,
+                )
+            await queue.pass_turn(session, customer_id, endpoint.id if endpoint else None, now)
+            if endpoint is None:
+                return []
+            secret = EncryptedSecret(endpoint.secret_ciphertext, endpoint.secret_key_id)
+            return [
+                ClaimedDelivery(
+                    claim=Claim(row.id, row.fence, row.attempt_number),
+                    event_id=row.event_id,
+                    endpoint_id=endpoint.id,
+                    url=endpoint.url,
+                    secret=secret,
+                    payload=row.payload,
+                    lease_expires_at=lease_expires_at,
+                )
+                for row in claimed
+            ]
+
+        return await self._database.transaction(work)
+
+    async def record(
+        self,
+        claim: Claim,
+        *,
+        status_code: int | None,
+        error_type: ErrorType | None,
+        duration_ms: int,
+    ) -> bool:
+        """Store a result. Until step 4, every failure is final.
+
+        Returns False if the delivery was taken over, or if this result is already stored.
+        """
+        now = self._clock.now()
+        failure_reason = None
+        if error_type is ErrorType.SECRET_ERROR:
+            failure_reason = "secret_error"
+        elif error_type is not None:
+            failure_reason = "attempts_exhausted"
+        return await self._database.transaction(
+            lambda session: queue.finish(
+                session,
+                claim,
+                failure_reason=failure_reason,
+                status_code=status_code,
+                error_type=error_type,
+                duration_ms=duration_ms,
+                now=now,
+            )
+        )
+
+    async def release(self, claim: Claim) -> bool:
+        """Give back a delivery that was not handed to the HTTP client. Nothing is counted."""
+        now = self._clock.now()
+        return await self._database.transaction(lambda session: queue.release(session, claim, now))
+
+    async def sweep(self) -> Sequence[Reclaimed]:
+        """Take back all deliveries whose lease has expired, in short transactions."""
+        now = self._clock.now()
+        retry_at = now + self._crash_retry_delay
+        found: list[Reclaimed] = []
+        while True:
+            batch = await self._database.transaction(
+                lambda session: queue.reclaim_expired(
+                    session, max_attempts=self._max_attempts, now=now, retry_at=retry_at
+                )
+            )
+            found.extend(batch)
+            if len(batch) < queue.SWEEP_BATCH:
+                return found
+
+    async def count_endpoints_with_other_key(self) -> int:
+        now = self._clock.now()
+        return await self._database.transaction(
+            lambda session: queue.count_endpoints_with_other_key(session, self._key_id, now)
+        )
