@@ -6,7 +6,7 @@ import logging
 from collections.abc import Iterator
 
 import pytest
-from conftest import TestCustomer, api_settings, running_client
+from conftest import TestCustomer, api_settings, running_client, send_event
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -128,6 +128,36 @@ async def test_database_error_does_not_repeat_the_row(
     assert "CheckViolationError" in logged_exception
     assert str(customer.id) in str(caught.value)
     assert str(customer.id) not in logged_exception
+
+
+async def test_event_payload_and_key_do_not_leak(
+    database: DatabaseSettings, customer: TestCustomer, logs: io.StringIO
+) -> None:
+    payload, key = b'{"card": "payload-marker"}', "key-marker"
+    app = create_app(api_settings(database))
+    async with running_client(app) as client:
+        responses = [
+            await send_event(client, customer, *request)
+            for request in (
+                (key, payload),
+                (key, payload),
+                (key, payload + b" "),
+                (key, payload + b"}"),
+                (f"{key} {key}", payload),
+            )
+        ]
+        # Skip our own check of the length, so that Postgres refuses the row and describes it.
+        with pytest.raises(IntegrityError) as caught:
+            await app.state.services.events.accept(customer.id, key * 30, payload)
+    assert [response.status_code for response in responses] == [202, 202, 422, 400, 400]
+    assert key in str(caught.value)
+    logging.getLogger("uvicorn.error").error("Exception in ASGI application", exc_info=caught.value)
+    logged = logs.getvalue()
+    assert "INSERT INTO events" in logged
+    assert "constraint ck_events_idempotency_key_length" in logged
+    for text_seen in (logged, *(response.text for response in responses)):
+        for marker in ("payload-marker", b"payload-marker".hex(), key):
+            assert marker not in text_seen
 
 
 def format_error(error: Exception) -> str:

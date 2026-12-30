@@ -117,3 +117,20 @@ def test_server_does_not_start_with_bad_settings(monkeypatch: pytest.MonkeyPatch
     assert "WEBHOOK_RELAY_ENCRYPTION_KEY: Value error, must be standard base64" in result.stderr
     assert "Traceback" not in result.stderr
     assert "very-secret-but-wrong" not in result.stdout + result.stderr
+
+
+def test_body_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    set_valid(monkeypatch)
+    settings = load_settings(ApiSettings)
+    assert (settings.max_payload_bytes, settings.body_timeout_seconds) == (262144, 10)
+    for name, bad in (
+        ("MAX_PAYLOAD_BYTES", "0"),
+        ("MAX_PAYLOAD_BYTES", "1048577"),
+        ("BODY_TIMEOUT_SECONDS", "0"),
+        ("BODY_TIMEOUT_SECONDS", "61"),
+        ("BODY_TIMEOUT_SECONDS", "nan"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setenv(f"WEBHOOK_RELAY_{name}", bad)
+            with pytest.raises(ConfigurationError, match=name):
+                load_settings(ApiSettings)

@@ -31,7 +31,7 @@ router = APIRouter(
 @router.post(
     "",
     status_code=status.HTTP_201_CREATED,
-    responses={code: {"model": ErrorResponse} for code in (400, 409, 422)},
+    responses={code: {"model": ErrorResponse} for code in (400, 408, 409, 413, 422)},
 )
 async def register_endpoint(
     body: EndpointCreate, customer_id: CustomerId, services: ServicesDep, response: Response

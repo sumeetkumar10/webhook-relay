@@ -28,6 +28,14 @@ class EndpointLimitError(WebhookRelayError):
     """The customer already has the maximum number of active endpoints."""
 
 
+class InvalidPayloadError(WebhookRelayError):
+    """An event payload is not strict JSON. The message never repeats any of it."""
+
+
+class IdempotencyKeyReusedError(WebhookRelayError):
+    """The customer already used this idempotency key for an event with other bytes."""
+
+
 class SecretDecryptionError(WebhookRelayError):
     """A stored signing secret cannot be decrypted."""
 

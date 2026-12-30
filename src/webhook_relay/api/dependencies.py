@@ -9,17 +9,21 @@ from fastapi import Depends, Request, Response, Security
 from fastapi.routing import APIRoute
 from fastapi.security import HTTPBearer
 
+from webhook_relay.api.body import BodyLimits, read_body, with_body
 from webhook_relay.api.errors import error_response
 from webhook_relay.services.api_keys import ApiKeyService
 from webhook_relay.services.endpoints import EndpointService
+from webhook_relay.services.events import EventService
 from webhook_relay.services.readiness import ReadinessService
 
 
 @dataclass(frozen=True)
 class Services:
+    body_limits: BodyLimits
     readiness: ReadinessService
     api_keys: ApiKeyService
     endpoints: EndpointService
+    events: EventService
 
 
 def get_services(request: Request) -> Services:
@@ -28,10 +32,11 @@ def get_services(request: Request) -> Services:
 
 
 class AuthenticatedRoute(APIRoute):
-    """A route that checks the API key before FastAPI reads the body.
+    """A route that checks the API key before anything reads the body, and limits the body.
 
     FastAPI parses the body before it runs dependencies. With an ordinary dependency, a request
-    with a bad key and a bad body would get 422 instead of 401.
+    with a bad key and a bad body would get 422 instead of 401. FastAPI's own body limit is not
+    used, because it can answer 413 before the key is checked and has no time limit.
     """
 
     # Any is part of the signature that FastAPI defines for this method.
@@ -52,6 +57,10 @@ class AuthenticatedRoute(APIRoute):
                     headers={"WWW-Authenticate": "Bearer"},
                 )
             request.state.customer_id = customer_id
+            if self.body_field is not None:
+                # FastAPI is about to read the body. Routes without a body model do it themselves.
+                body = await read_body(request, get_services(request).body_limits)
+                request = with_body(request, body)
             return await handle(request)
 
         return authenticate_and_handle

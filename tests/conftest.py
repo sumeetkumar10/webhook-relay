@@ -3,25 +3,28 @@
 import asyncio
 import base64
 import secrets
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
 import httpx
 import pytest
+import uvicorn
 from alembic import command
 from alembic.config import Config
 from fastapi import FastAPI
 from pydantic import Field
 from pydantic_settings import BaseSettings
-from sqlalchemy import text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from webhook_relay.api.app import create_app
 from webhook_relay.clock import SystemClock
 from webhook_relay.database import DATABASE_ERRORS, Database, create_engine
+from webhook_relay.models import Delivery, Endpoint, Event
 from webhook_relay.services.api_keys import ApiKeyService
 from webhook_relay.services.customers import CustomerService
 from webhook_relay.settings import (
@@ -67,20 +70,20 @@ def postgres_server() -> DatabaseSettings:
 @pytest.fixture(scope="session")
 def empty_database(postgres_server: DatabaseSettings) -> Iterator[DatabaseSettings]:
     """A database without tables, for the migration tests."""
-    with _temporary_database(postgres_server) as settings:
+    with temporary_database(postgres_server) as settings:
         yield settings
 
 
 @pytest.fixture(scope="session")
 def database(postgres_server: DatabaseSettings) -> Iterator[DatabaseSettings]:
     """A migrated database shared by all tests. Each test creates its own customers."""
-    with _temporary_database(postgres_server) as settings:
+    with temporary_database(postgres_server) as settings:
         command.upgrade(alembic_config(settings), "head")
         yield settings
 
 
 @contextmanager
-def _temporary_database(server: DatabaseSettings) -> Iterator[DatabaseSettings]:
+def temporary_database(server: DatabaseSettings) -> Iterator[DatabaseSettings]:
     name = f"webhook_relay_test_{secrets.token_hex(6)}"
     asyncio.run(run_on_server(server, f"CREATE DATABASE {name}"))
     try:
@@ -117,6 +120,21 @@ async def running_client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
         yield client
 
 
+@asynccontextmanager
+async def running_server(app: FastAPI) -> AsyncIterator[int]:
+    """The app behind a real uvicorn on a local port, for tests about connections."""
+    server = uvicorn.Server(uvicorn.Config(app, port=0, log_config=None, access_log=False))
+    serving = asyncio.create_task(server.serve())
+    async with asyncio.timeout(5):
+        while not server.started:  # noqa: ASYNC110 - uvicorn has no event for this
+            await asyncio.sleep(0.01)
+    try:
+        yield server.servers[0].sockets[0].getsockname()[1]
+    finally:
+        server.should_exit = True
+        await serving
+
+
 @pytest.fixture
 async def client(database: DatabaseSettings) -> AsyncIterator[httpx.AsyncClient]:
     async with running_client(create_app(api_settings(database))) as client:
@@ -141,6 +159,50 @@ class TestCustomer:
     @property
     def auth(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.api_key}"}
+
+
+class FixedClock:
+    def now(self) -> datetime:
+        return datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+
+
+async def register_endpoint(client: httpx.AsyncClient, customer: TestCustomer) -> str:
+    body = {"url": "https://example.com/hook"}
+    response = await client.post("/v1/endpoints", json=body, headers=customer.auth)
+    endpoint_id: str = response.json()["id"]
+    return endpoint_id
+
+
+async def disable_endpoints(
+    sessions: async_sessionmaker[AsyncSession], customer: TestCustomer
+) -> None:
+    """Disable all of them in the table, because the API cannot do it before step 4."""
+    async with sessions.begin() as session:
+        await session.execute(
+            update(Endpoint).where(Endpoint.customer_id == customer.id).values(status="disabled")
+        )
+
+
+async def send_event(
+    client: httpx.AsyncClient, customer: TestCustomer, key: str, payload: bytes = b"{}"
+) -> httpx.Response:
+    headers = {**customer.auth, "Idempotency-Key": key, "Content-Type": "application/json"}
+    return await client.post("/v1/events", content=payload, headers=headers)
+
+
+async def stored_events(
+    sessions: async_sessionmaker[AsyncSession], customer: TestCustomer
+) -> Sequence[Event]:
+    async with sessions() as session:
+        return (await session.scalars(select(Event).where(Event.customer_id == customer.id))).all()
+
+
+async def count_deliveries(
+    sessions: async_sessionmaker[AsyncSession], customer: TestCustomer
+) -> int:
+    query = select(func.count()).where(Delivery.customer_id == customer.id)
+    async with sessions() as session:
+        return (await session.scalars(query)).one()
 
 
 async def create_customer(sessions: async_sessionmaker[AsyncSession]) -> TestCustomer:

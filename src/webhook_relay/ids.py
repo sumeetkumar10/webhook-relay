@@ -9,6 +9,8 @@ class IdPrefix(StrEnum):
     CUSTOMER = "cus"
     API_KEY = "key"
     ENDPOINT = "ep"
+    EVENT = "evt"
+    DELIVERY = "dlv"
 
 
 def format_id(prefix: IdPrefix, value: UUID) -> str:

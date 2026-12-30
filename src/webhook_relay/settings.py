@@ -45,6 +45,9 @@ class ApiSettings(DatabaseSettings):
     allowed_endpoint_ports: Annotated[frozenset[Port], NoDecode] = frozenset({443})
     receiver_allowlist: Annotated[frozenset[Receiver], NoDecode] = frozenset()
     max_active_endpoints: Annotated[int, Field(ge=1, le=1000)] = 20
+    # Both apply to every request body, not only to events.
+    max_payload_bytes: Annotated[int, Field(ge=1, le=1024 * 1024)] = 256 * 1024
+    body_timeout_seconds: Annotated[float, Field(gt=0, le=60)] = 10.0
     # For one transaction. A request has at most two: the API key check, then its own work.
     database_timeout_seconds: Annotated[float, Field(gt=0, le=60)] = 5.0
     readiness_timeout_seconds: Annotated[float, Field(gt=0, le=60)] = 2.0

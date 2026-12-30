@@ -1,6 +1,6 @@
 # webhook-relay: design and build plan
 
-**Status:** step 1 is built. Steps 2 to 7 are not.
+**Status:** steps 1 and 2 are built. Steps 3 to 7 are not.
 
 ## Contents
 
@@ -155,7 +155,7 @@ Index: `(customer_id) WHERE status = 'active'`, for fan-out and claiming.
 | Column | Notes |
 |---|---|
 | `id`, `customer_id` | Primary key; foreign key; `UNIQUE (customer_id, id)` |
-| `idempotency_key` | Not null, `UNIQUE (customer_id, idempotency_key)` |
+| `idempotency_key` | Not null, 1 to 255 characters, `UNIQUE (customer_id, idempotency_key)` |
 | `payload` | `bytea`: the exact request body |
 | `payload_sha256` | Compared when an idempotency key is reused |
 | `created_at` | |
@@ -181,6 +181,10 @@ number formatting. The bytes sent would then differ from the bytes the customer 
 
 Constraint: `UNIQUE (event_id, endpoint_id)`. The "exactly when" rules above are `CHECK`
 constraints.
+
+Step 2 creates only pending deliveries, so it has only the ids, `status` (always `pending`),
+`next_attempt_at` (not null) and `created_at`. Step 3 adds the other statuses together with the
+columns and `CHECK` constraints that they need.
 
 | Index on deliveries | Used for | Step |
 |---|---|---|
@@ -246,11 +250,61 @@ transactions, the API key check and its own work, so it spends at most 10 second
 Postgres already hangs when the request arrives, it ends after 5 seconds. Migrations and the CLI have
 no such limit.
 
+**Request bodies.** Every `/v1` route with a body checks the API key first and then reads the body with
+two limits: its size (`maximum payload`, 256 KiB by default) and the time until all of it has arrived
+(`body timeout`, 10 seconds by default). No database connection is held while reading. If the response
+starts before the whole body was read, for example a `401` or `413`, the server closes the connection
+(`Connection: close`). Otherwise it would go on receiving a body that it already refused. A client that
+is still sending may then see a connection error instead of the response.
+
+**Longest `POST /v1/events` request.** With the default settings it takes at most 20 seconds after its
+headers have arrived, plus a moment of our own processing:
+
+| Part | At most |
+|---|---|
+| API key check | 5 s |
+| Reading the body | 10 s |
+| Accept transaction, including waiting for another request with the same key | 5 s |
+| **Total** | **20 s** |
+
+Clients should wait longer than that before they give up. A client that disconnects earlier cancels its
+request: if the accept transaction has not started to commit, nothing is stored.
+
 **`503` when registering an endpoint.** If the connection is lost during the commit, the endpoint may
 exist although the client never saw its signing secret. Registration has no idempotency key, so a
 blind retry can create a second endpoint, and the first one counts towards the limit and receives
 events that the client cannot verify. Clients should call `GET /v1/endpoints` before retrying. The
 secret of such an endpoint cannot be shown again; from step 4 it can be disabled.
+
+### Error codes
+
+Every error of the API has the same shape. `code` is stable and meant for programs, `message` is for
+people and may change. Neither repeats what the client sent.
+
+```json
+{"error": {"code": "idempotency_key_reused", "message": "..."}}
+```
+
+| Status | Code | Meaning | Step |
+|---|---|---|---|
+| `400` | `bad_request` | `POST /v1/endpoints`: the body cannot be decoded | 1 |
+| `400` | `invalid_url` | The endpoint URL is not acceptable | 1 |
+| `400` | `invalid_idempotency_key` | `Idempotency-Key` is missing, malformed or repeated | 2 |
+| `400` | `invalid_payload` | The event is empty, not strict JSON in UTF-8, or nested too deep | 2 |
+| `401` | `unauthorized` | The API key is missing or wrong | 1 |
+| `404` | `not_found` | No such resource, or it belongs to another customer | 1 |
+| `405` | `method_not_allowed` | The path does not support this method | 1 |
+| `408` | `request_timeout` | The body did not arrive in time | 2 |
+| `409` | `endpoint_limit_reached` | The customer is at the active endpoint limit | 1 |
+| `413` | `payload_too_large` | The body is over the size limit | 2 |
+| `415` | `unsupported_media_type` | The event is not `application/json`, or it is compressed | 2 |
+| `422` | `idempotency_key_reused` | The key was already used for an event with other bytes | 2 |
+| `422` | `invalid_request` | `POST /v1/endpoints`: the body has the wrong shape | 1 |
+| `500` | `internal_error` | A mistake in the service | 1 |
+| `503` | `service_unavailable` | Postgres is unavailable or did not answer in time | 1 |
+
+Later steps add their codes to this table. If a client disconnects, the log shows its request with
+status `400`, but nobody receives that response.
 
 ### POST /v1/events
 
@@ -275,9 +329,10 @@ Content-Type: application/json
 | New key | `202` with the new event |
 | Same key, same bytes | `202` with the original event, plus `Idempotent-Replayed: true` |
 | Same key, different bytes | `422` |
-| Missing or malformed `Idempotency-Key` | `400` |
-| Not valid JSON in UTF-8, or an empty body | `400` |
+| Missing, malformed or repeated `Idempotency-Key` | `400` |
+| Not valid JSON in UTF-8, an empty body, or more than 1,000 levels of nesting | `400` |
 | Bad or missing API key | `401` |
+| The whole body did not arrive within the body timeout | `408` |
 | Body over the configured limit | `413`, enforced while reading, not only from `Content-Length` |
 | Not `application/json`, or a compressed body | `415` |
 | Postgres unavailable, or connection lost during the commit | `503`: the outcome is not confirmed, and the event may or may not be stored. The client must retry with the same key and the same bytes. |
@@ -285,8 +340,18 @@ Content-Type: application/json
 - **Same body means same bytes.** `{"a":1}` and `{ "a": 1 }` are the same JSON but different
   bodies, so reusing a key with the other formatting returns `422`. A client that retries should
   resend the bytes it sent the first time.
+- **Order of checks.** The first failure decides the response: API key (`401`), content type and
+  encoding (`415`), `Idempotency-Key` (`400`), declared size (`413`), reading the body (`413`, `408`),
+  JSON (`400`), then the accept transaction (`422`, `503`, `202`).
+- **`Idempotency-Key`** has 1 to 255 visible ASCII characters (0x21 to 0x7E) without the comma, so
+  also no spaces. Proxies may join repeated headers with a comma. Keys are compared exactly: upper and
+  lower case differ, and quotes are part of the key. The key is never logged or returned.
 - **JSON is checked strictly.** Python's parser accepts `NaN` and `Infinity`, which are not JSON.
-  They are rejected, and so is nesting too deep to parse.
+  They are rejected, and so is a byte order mark. Numbers may have any length.
+- **Nesting** may be at most 1,000 levels deep; `[]` is one level and `[[]]` is two. This is our own
+  limit. Python's parser has one too, but it is not documented and differs between builds.
+- **`delivery_count`** is the number of deliveries created with the event. A repeated request counts the
+  original deliveries, so it gets the original number even if endpoints were added or disabled since.
 - **No active endpoints.** The event is still accepted, with `"delivery_count": 0`. Endpoints
   registered later do not receive earlier events.
 
@@ -472,7 +537,11 @@ after it commits.
 - **How it works under concurrency.** The insert uses `ON CONFLICT DO NOTHING`. If another request
   with the same key is still open, Postgres makes this one wait. If the other commits, a second
   statement reads its row and compares the payload hash. If it rolls back, this insert goes ahead.
-  Exactly one event is created.
+  Exactly one event is created. If the other stays open for too long, this request reaches the database
+  timeout and gets `503`. It has stored nothing and can be retried.
+- **Clients that give up.** A client may disconnect while its request waits like this. The API notices
+  and cancels the transaction, so nothing is stored for a client that is gone, even if the other
+  request then rolls back.
 - **Reason.** A client whose connection dropped can safely send the event again.
 - **Alternatives.** Checking first and then inserting has a race. A lock in Redis adds a second
   source of truth. An optional key makes unsafe retries easy to write by accident. Comparing
@@ -674,11 +743,13 @@ are approved for step 1.
 
 ### Proposed defaults
 
-These are starting values chosen by reasoning, not measurements. All are configurable.
+These are starting values chosen by reasoning, not measurements. All are configurable unless noted.
 
 | Setting | Default | Why |
 |---|---|---|
 | Maximum payload | 256 KiB | The spec recommends staying under about 20 KB; this leaves room |
+| Body timeout | 10 s | Plenty for 256 KiB, and an end for clients that stall |
+| JSON nesting (not configurable) | 1,000 levels | Far more than real events need, and safely below the limit of Python's parser |
 | Active endpoints per customer | 20 | Limits fan-out in the accept transaction |
 | Database timeout, per API transaction | 5 s | Long compared with any query here; a request has at most two transactions |
 | Total request timeout | 15 s | Lower end of the spec's 15 to 30 s |
@@ -760,6 +831,8 @@ internet are not trusted.
 | Encryption key and database both leak | None in v1 | Signing secrets exposed; endpoints must be registered again |
 | Customer reads or changes another customer's data | Every query filtered by customer; composite foreign keys; `404` for others' resources | Depends on tests for every route |
 | Customer exhausts the service | Payload limit, endpoint limit, in-flight limits, customers take turns | No request rate limit in v1 |
+| Client sends its body very slowly | Body timeout; no database connection is held while reading | Slow request headers are not covered. A real deployment needs a reverse proxy with its own timeouts. |
+| Client opens a very large number of connections | None in v1 | A real deployment needs a reverse proxy that limits connections. Not part of this project. |
 | Service used to send traffic at a third party | In-flight and endpoint limits, backoff | URL ownership is not verified in v1 (open question) |
 | Malicious receiver holds connections or sends huge responses | Total deadline, read limit, no decompression | None known |
 | Secrets in logs | Never logged; settings use secret types; covered by a test | None known |
