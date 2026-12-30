@@ -2,6 +2,7 @@ import asyncio
 import gzip
 import time
 from collections.abc import Callable
+from ipaddress import ip_address
 from pathlib import Path
 
 import httpcore
@@ -439,3 +440,24 @@ def test_httpx_reads_urls_like_our_policy(url: str) -> None:
     seen = httpx.URL(parsed.url)
     assert seen.raw_host.decode() == parsed.host.strip("[]")
     assert (seen.port or 443) == parsed.port
+
+
+async def test_unexpected_lookup_errors_give_their_place_back(dns: FakeDns) -> None:
+    """Every caller gets an answer, and three errors do not use up two places."""
+    dns.set("broken.example", ["not an address"])
+    dns.set("good.example", ["8.8.8.8"])
+    resolver = Resolver(2)
+    for _ in range(3):
+        # The error itself, and neither a ResolutionError nor a wait until the deadline.
+        with pytest.raises(ValueError, match="not an address"):
+            async with asyncio.timeout(2):
+                await resolver.resolve("broken.example", 443)
+    async with asyncio.timeout(2):
+        assert await resolver.resolve("good.example", 443) == [ip_address("8.8.8.8")]
+
+
+async def test_unexpected_lookup_error_is_not_a_dns_error(dns: FakeDns, network: list[str]) -> None:
+    dns.set("broken.example", ["not an address"])
+    with pytest.raises(ValueError, match="not an address"):
+        await make_client(request_timeout=2).post("https://broken.example/", {}, b"{}")
+    assert network == []

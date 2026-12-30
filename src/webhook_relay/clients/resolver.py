@@ -24,25 +24,35 @@ class Resolver:
         self._free_threads = asyncio.Semaphore(max_threads)
 
     async def resolve(self, host: str, port: int) -> list[IpAddress]:
-        """All addresses of the host, in the order of the system. Never empty."""
+        """All addresses of the host, in the order of the system. Never empty.
+
+        Raises ResolutionError if there is none. An unexpected error reaches the caller as it is.
+        """
         await self._free_threads.acquire()
         loop = asyncio.get_running_loop()
         answer: asyncio.Future[list[IpAddress]] = loop.create_future()
 
-        def finish(addresses: list[IpAddress]) -> None:
+        def finish(result: list[IpAddress] | BaseException) -> None:
             self._free_threads.release()
             if answer.done():
                 return  # the caller gave up
-            if addresses:
-                answer.set_result(addresses)
+            if isinstance(result, BaseException):
+                answer.set_exception(result)
+            elif result:
+                answer.set_result(result)
             else:
                 answer.set_exception(ResolutionError("The host name cannot be resolved"))
 
         def look_up() -> None:
-            addresses = _look_up(host, port)
+            result: list[IpAddress] | BaseException
+            try:
+                result = _look_up(host, port)
+            except BaseException as error:
+                # Whatever it is, the place must be given back and the caller must hear of it.
+                result = error
             # The loop is closed if the process is ending.
             with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(finish, addresses)
+                loop.call_soon_threadsafe(finish, result)
 
         try:
             threading.Thread(target=look_up, name="dns", daemon=True).start()
