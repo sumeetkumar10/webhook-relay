@@ -3,7 +3,6 @@
 import hashlib
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal, cast
 from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,11 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from webhook_relay.clock import Clock
 from webhook_relay.database import Database
 from webhook_relay.errors import IdempotencyKeyReusedError, NotFoundError
-from webhook_relay.models import Delivery
 from webhook_relay.payload import check_payload
 from webhook_relay.repositories import deliveries, events
-
-type DeliveryStatus = Literal["pending"]
+from webhook_relay.services.deliveries import DeliveryInfo, to_info
 
 
 @dataclass(frozen=True)
@@ -25,15 +22,6 @@ class AcceptedEvent:
     delivery_count: int
     # True if an earlier request with the same key and bytes created the event.
     replayed: bool
-
-
-@dataclass(frozen=True)
-class DeliveryInfo:
-    id: UUID
-    endpoint_id: UUID
-    status: DeliveryStatus
-    next_attempt_at: datetime
-    created_at: datetime
 
 
 @dataclass(frozen=True)
@@ -96,17 +84,6 @@ class EventService:
             if created_at is None:
                 raise NotFoundError("Event not found")
             found = await deliveries.list_for_event(session, customer_id, event_id)
-            return EventInfo(event_id, created_at, [_to_info(delivery) for delivery in found])
+            return EventInfo(event_id, created_at, [to_info(delivery) for delivery in found])
 
         return await self._database.transaction(read)
-
-
-def _to_info(delivery: Delivery) -> DeliveryInfo:
-    return DeliveryInfo(
-        id=delivery.id,
-        endpoint_id=delivery.endpoint_id,
-        # A CHECK constraint allows only this value.
-        status=cast(DeliveryStatus, delivery.status),
-        next_attempt_at=delivery.next_attempt_at,
-        created_at=delivery.created_at,
-    )

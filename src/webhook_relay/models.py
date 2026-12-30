@@ -1,9 +1,11 @@
 """Database tables."""
 
 from datetime import datetime
+from enum import StrEnum
 from uuid import UUID
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -115,8 +117,39 @@ class Delivery(Base):
             ["customer_id", "endpoint_id"], ["endpoints.customer_id", "endpoints.id"]
         ),
         UniqueConstraint("event_id", "endpoint_id"),
-        # Step 3 adds the other statuses together with the columns that they need.
-        CheckConstraint("status = 'pending'", name="status"),
+        CheckConstraint("status IN ('pending', 'in_flight', 'succeeded', 'failed')", name="status"),
+        CheckConstraint(
+            "(next_attempt_at IS NULL) = (status IN ('succeeded', 'failed'))",
+            name="next_attempt_at",
+        ),
+        CheckConstraint(
+            "(completed_at IS NOT NULL) = (status IN ('succeeded', 'failed'))",
+            name="completed_at",
+        ),
+        CheckConstraint("(lease_owner IS NOT NULL) = (status = 'in_flight')", name="lease_owner"),
+        CheckConstraint(
+            "(lease_expires_at IS NOT NULL) = (status = 'in_flight')", name="lease_expires_at"
+        ),
+        CheckConstraint(
+            "(failure_reason IS NOT NULL) = (status = 'failed') AND failure_reason IN"
+            " ('attempts_exhausted', 'secret_error', 'gone', 'endpoint_disabled')",
+            name="failure_reason",
+        ),
+        CheckConstraint(
+            "fence >= 0 AND attempts_in_budget >= 0 AND attempts_in_budget <= attempts_total",
+            name="counters",
+        ),
+        Index(
+            "ix_deliveries_endpoint_id_next_attempt_at_pending",
+            "endpoint_id",
+            "next_attempt_at",
+            postgresql_where=text("status = 'pending'"),
+        ),
+        Index(
+            "ix_deliveries_lease_expires_at_in_flight",
+            "lease_expires_at",
+            postgresql_where=text("status = 'in_flight'"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
@@ -124,5 +157,62 @@ class Delivery(Base):
     event_id: Mapped[UUID]
     endpoint_id: Mapped[UUID]
     status: Mapped[str] = mapped_column(Text)
-    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # Null exactly when the status is final. In flight, it is still the time when it became due.
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Goes up at every handover. A write that carries an old fence changes nothing.
+    fence: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    lease_owner: Mapped[UUID | None]
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    attempts_total: Mapped[int] = mapped_column(server_default=text("0"))
+    attempts_in_budget: Mapped[int] = mapped_column(server_default=text("0"))
+    failure_reason: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()")
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ErrorType(StrEnum):
+    """Why an attempt did not succeed. Not a CHECK constraint, so a new one needs no migration."""
+
+    HTTP_STATUS = "http_status"
+    TIMEOUT = "timeout"
+    DNS_ERROR = "dns_error"
+    CONNECT_ERROR = "connect_error"
+    TLS_ERROR = "tls_error"
+    CONNECTION_LOST = "connection_lost"
+    INVALID_RESPONSE = "invalid_response"
+    BLOCKED_ADDRESS = "blocked_address"
+    BLOCKED_PORT = "blocked_port"
+    BLOCKED_SCHEME = "blocked_scheme"
+    SECRET_ERROR = "secret_error"
+    WORKER_CRASH = "worker_crash"
+
+
+class Attempt(Base):
+    __tablename__ = "attempts"
+    __table_args__ = (
+        UniqueConstraint("delivery_id", "attempt_number"),
+        CheckConstraint("attempt_number >= 1", name="attempt_number"),
+        CheckConstraint(
+            "outcome IN ('in_progress', 'succeeded', 'failed', 'crashed')", name="outcome"
+        ),
+        CheckConstraint("(finished_at IS NULL) = (outcome = 'in_progress')", name="finished_at"),
+        CheckConstraint(
+            "(duration_ms IS NOT NULL) = (outcome IN ('succeeded', 'failed'))", name="duration_ms"
+        ),
+        CheckConstraint(
+            "(error_type IS NOT NULL) = (outcome IN ('failed', 'crashed'))", name="error_type"
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    delivery_id: Mapped[UUID] = mapped_column(ForeignKey("deliveries.id"))
+    attempt_number: Mapped[int]
+    outcome: Mapped[str] = mapped_column(Text)
+    status_code: Mapped[int | None]
+    duration_ms: Mapped[int | None]
+    error_type: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

@@ -5,13 +5,14 @@ from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
+from alembic.util import CommandError
 from conftest import TestCustomer, alembic_config, create_customer, temporary_database
 from sqlalchemy import Connection, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from webhook_relay.database import create_engine
-from webhook_relay.models import ApiKey, Base, Customer, Delivery, Endpoint, Event
+from webhook_relay.models import ApiKey, Attempt, Base, Customer, Delivery, Endpoint, Event
 from webhook_relay.settings import DatabaseSettings
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -114,20 +115,22 @@ async def insert_delivery(
     customer_id: UUID,
     event_id: UUID,
     endpoint_id: UUID,
-    status: str = "pending",
-) -> None:
+    **changes: object,
+) -> UUID:
+    values: dict[str, object] = {
+        "id": uuid4(),
+        "customer_id": customer_id,
+        "event_id": event_id,
+        "endpoint_id": endpoint_id,
+        "status": "pending",
+        "next_attempt_at": NOW,
+        "created_at": NOW,
+        **changes,
+    }
     async with sessions.begin() as session:
-        session.add(
-            Delivery(
-                id=uuid4(),
-                customer_id=customer_id,
-                event_id=event_id,
-                endpoint_id=endpoint_id,
-                status=status,
-                next_attempt_at=NOW,
-                created_at=NOW,
-            )
-        )
+        delivery = Delivery(**values)
+        session.add(delivery)
+    return delivery.id
 
 
 async def test_customer_name_constraint(sessions: async_sessionmaker[AsyncSession]) -> None:
@@ -188,7 +191,7 @@ async def test_delivery_constraints(
     event = await insert_event(sessions, customer.id)
     endpoint = await insert_endpoint(sessions, customer)
     with pytest.raises(IntegrityError, match="ck_deliveries_status"):
-        await insert_delivery(sessions, customer.id, event, endpoint, status="succeeded")
+        await insert_delivery(sessions, customer.id, event, endpoint, status="queued")
     await insert_delivery(sessions, customer.id, event, endpoint)
     with pytest.raises(IntegrityError, match="uq_deliveries_event_id_endpoint_id"):
         await insert_delivery(sessions, customer.id, event, endpoint)
@@ -242,8 +245,18 @@ async def fill_step_2_tables(settings: DatabaseSettings) -> None:
         customer_id, endpoint_id = (
             await session.execute(text("SELECT customer_id, id FROM endpoints LIMIT 1"))
         ).one()
-    event_id = await insert_event(sessions, customer_id)
-    await insert_delivery(sessions, customer_id, event_id, endpoint_id)
+    for key in ("first", "second"):
+        event_id = await insert_event(sessions, customer_id, key=key)
+        # Exactly what the code of step 2 inserted. The model has columns that came later.
+        async with sessions.begin() as session:
+            await session.execute(
+                text(
+                    "INSERT INTO deliveries (id, customer_id, event_id, endpoint_id, status,"
+                    " next_attempt_at, created_at) VALUES (gen_random_uuid(), :customer_id,"
+                    " :event_id, :endpoint_id, 'pending', '2026-01-01Z', '2026-01-01Z')"
+                ),
+                {"customer_id": customer_id, "event_id": event_id, "endpoint_id": endpoint_id},
+            )
     await engine.dispose()
 
 
@@ -256,3 +269,187 @@ async def step_1_rows(settings: DatabaseSettings) -> list[list[str]]:
         ]
     await engine.dispose()
     return rows
+
+
+FINAL = {"next_attempt_at": None, "completed_at": NOW}
+LEASE = {"status": "in_flight", "lease_owner": uuid4(), "lease_expires_at": NOW}
+
+
+@pytest.mark.parametrize(
+    "allowed",
+    [
+        LEASE,
+        {"status": "succeeded", **FINAL},
+        *(
+            {"status": "failed", "failure_reason": reason, **FINAL}
+            for reason in ("attempts_exhausted", "secret_error", "gone", "endpoint_disabled")
+        ),
+        {"attempts_total": 3, "attempts_in_budget": 1, "fence": 2**40},
+    ],
+)
+async def test_allowed_delivery_states(
+    sessions: async_sessionmaker[AsyncSession], customer: TestCustomer, allowed: dict[str, object]
+) -> None:
+    event = await insert_event(sessions, customer.id)
+    endpoint = await insert_endpoint(sessions, customer)
+    await insert_delivery(sessions, customer.id, event, endpoint, **allowed)
+
+
+@pytest.mark.parametrize(
+    ("constraint", "refused"),
+    [
+        ("next_attempt_at", {"next_attempt_at": None}),
+        ("next_attempt_at", {"status": "succeeded", "completed_at": NOW}),
+        ("completed_at", {"completed_at": NOW}),
+        ("completed_at", {"status": "succeeded", "next_attempt_at": None}),
+        ("lease_owner", {"lease_owner": uuid4()}),
+        ("lease_owner", {**LEASE, "lease_owner": None}),
+        ("lease_expires_at", {"lease_expires_at": NOW}),
+        ("lease_expires_at", {**LEASE, "lease_expires_at": None}),
+        ("failure_reason", {"failure_reason": "gone"}),
+        ("failure_reason", {"status": "failed", **FINAL}),
+        ("failure_reason", {"status": "failed", "failure_reason": "other", **FINAL}),
+        ("counters", {"fence": -1}),
+        ("counters", {"attempts_total": 1, "attempts_in_budget": 2}),
+        ("counters", {"attempts_total": 1, "attempts_in_budget": -1}),
+    ],
+)
+async def test_refused_delivery_states(
+    sessions: async_sessionmaker[AsyncSession],
+    customer: TestCustomer,
+    constraint: str,
+    refused: dict[str, object],
+) -> None:
+    event = await insert_event(sessions, customer.id)
+    endpoint = await insert_endpoint(sessions, customer)
+    with pytest.raises(IntegrityError, match=f"ck_deliveries_{constraint}"):
+        await insert_delivery(sessions, customer.id, event, endpoint, **refused)
+
+
+@pytest.mark.parametrize(
+    ("constraint", "refused"),
+    [
+        ("ck_attempts_attempt_number", {"attempt_number": 0}),
+        ("ck_attempts_outcome", {"outcome": "lost", "finished_at": NOW}),
+        ("ck_attempts_finished_at", {"finished_at": NOW}),
+        ("ck_attempts_duration_ms", {"duration_ms": 1}),
+        ("ck_attempts_duration_ms", {"outcome": "succeeded", "finished_at": NOW}),
+        ("ck_attempts_error_type", {"error_type": "timeout"}),
+        ("ck_attempts_error_type", {"outcome": "crashed", "finished_at": NOW}),
+        ("uq_attempts_delivery_id_attempt_number", {}),
+        ("fk_attempts_deliveries", {"delivery_id": uuid4()}),
+    ],
+)
+async def test_attempt_constraints(
+    sessions: async_sessionmaker[AsyncSession],
+    customer: TestCustomer,
+    constraint: str,
+    refused: dict[str, object],
+) -> None:
+    event = await insert_event(sessions, customer.id)
+    endpoint = await insert_endpoint(sessions, customer)
+    delivery = await insert_delivery(sessions, customer.id, event, endpoint)
+    valid: dict[str, object] = {
+        "delivery_id": delivery,
+        "attempt_number": 1,
+        "outcome": "in_progress",
+        "started_at": NOW,
+    }
+    async with sessions.begin() as session:
+        session.add(Attempt(id=uuid4(), **valid))
+    with pytest.raises(IntegrityError, match=constraint):
+        async with sessions.begin() as session:
+            session.add(Attempt(id=uuid4(), **{**valid, **refused}))
+
+
+async def test_queue_indexes_are_partial(sessions: async_sessionmaker[AsyncSession]) -> None:
+    query = "SELECT indexdef FROM pg_indexes WHERE tablename = 'deliveries'"
+    async with sessions() as session:
+        definitions = "\n".join(await session.scalars(text(query)))
+    assert "(endpoint_id, next_attempt_at) WHERE (status = 'pending'::text)" in definitions
+    assert "(lease_expires_at) WHERE (status = 'in_flight'::text)" in definitions
+
+
+async def rows(settings: DatabaseSettings, query: str) -> list[tuple[object, ...]]:
+    engine = create_engine(settings)
+    async with engine.begin() as connection:
+        found = [tuple(row) for row in await connection.execute(text(query))]
+    await engine.dispose()
+    return found
+
+
+async def change(settings: DatabaseSettings, statement: str) -> None:
+    engine = create_engine(settings)
+    async with engine.begin() as connection:
+        await connection.execute(text(statement))
+    await engine.dispose()
+
+
+STEP_2_COLUMNS = "id, customer_id, event_id, endpoint_id, status, next_attempt_at, created_at"
+STEP_2_DELIVERIES = f"SELECT {STEP_2_COLUMNS} FROM deliveries ORDER BY id"
+SCHEMA = (
+    "SELECT table_name, column_name, is_nullable, column_default FROM information_schema.columns"
+    " WHERE table_schema = 'public' ORDER BY 1, 2"
+)
+
+
+def test_worker_migration_keeps_pending_deliveries(postgres_server: DatabaseSettings) -> None:
+    with temporary_database(postgres_server) as settings:
+        config = alembic_config(settings)
+        command.upgrade(config, "0002")
+        asyncio.run(fill_step_1_tables(settings))
+        asyncio.run(fill_step_2_tables(settings))
+        old_schema = asyncio.run(rows(settings, SCHEMA))
+        before = asyncio.run(rows(settings, STEP_2_DELIVERIES))
+        assert len(before) == 2
+
+        command.upgrade(config, "0003")
+        assert asyncio.run(rows(settings, STEP_2_DELIVERIES)) == before
+        added = "SELECT DISTINCT fence, attempts_total, attempts_in_budget, updated_at = created_at"
+        assert asyncio.run(rows(settings, f"{added} FROM deliveries")) == [(0, 0, 0, True)]
+
+        # An API that still runs the code of step 2 can go on accepting events.
+        insert = f"""INSERT INTO deliveries ({STEP_2_COLUMNS})
+            SELECT gen_random_uuid(), d.customer_id, d.event_id, e.id, 'pending', now(), now()
+            FROM deliveries d JOIN endpoints e ON e.id <> d.endpoint_id LIMIT 1"""
+        asyncio.run(change(settings, insert))
+        before = asyncio.run(rows(settings, STEP_2_DELIVERIES))
+        assert len(before) == 3
+
+        # Nothing was attempted yet, so the way back is open.
+        command.downgrade(config, "0002")
+        assert asyncio.run(rows(settings, STEP_2_DELIVERIES)) == before
+        assert asyncio.run(rows(settings, SCHEMA)) == old_schema
+
+
+@pytest.mark.parametrize(
+    ("statement", "found"),
+    [
+        (
+            "INSERT INTO attempts (id, delivery_id, attempt_number, outcome, started_at)"
+            " SELECT gen_random_uuid(), id, 1, 'in_progress', now() FROM deliveries LIMIT 1",
+            "Found 1 attempts and 0 deliveries that are not pending",
+        ),
+        (
+            "UPDATE deliveries SET status = 'succeeded', next_attempt_at = NULL,"
+            " completed_at = now()",
+            "Found 0 attempts and 2 deliveries that are not pending",
+        ),
+    ],
+)
+def test_worker_migration_refuses_to_lose_history(
+    postgres_server: DatabaseSettings, statement: str, found: str
+) -> None:
+    with temporary_database(postgres_server) as settings:
+        config = alembic_config(settings)
+        command.upgrade(config, "0002")
+        asyncio.run(fill_step_1_tables(settings))
+        asyncio.run(fill_step_2_tables(settings))
+        command.upgrade(config, "0003")
+        asyncio.run(change(settings, statement))
+        contents = [f"SELECT t::text FROM {name} t ORDER BY id" for name in Base.metadata.tables]
+        queries = [SCHEMA, "SELECT version_num FROM alembic_version", *contents]
+        before = [asyncio.run(rows(settings, query)) for query in queries]
+        with pytest.raises(CommandError, match=found):
+            command.downgrade(config, "0002")
+        assert [asyncio.run(rows(settings, query)) for query in queries] == before
