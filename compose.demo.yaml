@@ -26,4 +26,3 @@ services:
       retries: 20
     # Python ignores SIGTERM as the first process of a container.
     init: true
-    profiles: [receiver]

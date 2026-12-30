@@ -100,7 +100,7 @@ The API is described at <http://localhost:8000/docs>. `docker compose down` stop
 the data. After `unset COMPOSE_FILE`, the next `docker compose up` uses the strict defaults again, and
 deliveries to the local receiver fail with `blocked_scheme`.
 
-`docker compose up --detach --scale worker=2` runs a second worker.
+`docker compose up --detach --scale worker=2 worker` runs a second worker.
 
 ## Checks
 
