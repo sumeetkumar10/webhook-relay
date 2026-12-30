@@ -22,6 +22,7 @@ dependencies = [
 
 [project.scripts]
 webhook-relay = "webhook_relay.cli:main"
+webhook-relay-worker = "webhook_relay.worker:main"
 
 [dependency-groups]
 dev = [

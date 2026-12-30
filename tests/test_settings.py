@@ -1,4 +1,5 @@
 import base64
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -9,6 +10,7 @@ from webhook_relay.settings import (
     ApiSettings,
     ConfigurationError,
     DatabaseSettings,
+    WorkerSettings,
     load_settings,
 )
 from webhook_relay.url_policy import Receiver, UrlPolicy
@@ -20,7 +22,7 @@ GOOD_KEY = base64.b64encode(bytes(range(32))).decode()
 def clean_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Hide the developer's .env file and settings."""
     monkeypatch.chdir(tmp_path)
-    for name in ApiSettings.model_fields:
+    for name in ApiSettings.model_fields | WorkerSettings.model_fields:
         monkeypatch.delenv(f"WEBHOOK_RELAY_{name.upper()}", raising=False)
 
 
@@ -134,3 +136,60 @@ def test_body_limits(monkeypatch: pytest.MonkeyPatch) -> None:
             patch.setenv(f"WEBHOOK_RELAY_{name}", bad)
             with pytest.raises(ConfigurationError, match=name):
                 load_settings(ApiSettings)
+
+
+def test_worker_defaults_fit_together(monkeypatch: pytest.MonkeyPatch) -> None:
+    set_valid(monkeypatch)
+    settings = load_settings(WorkerSettings)
+    assert (settings.request_timeout_seconds, settings.lease_seconds) == (15, 45)
+    assert settings.shutdown_seconds() == 27 < settings.shutdown_grace_seconds
+
+
+@pytest.mark.parametrize(
+    ("changes", "named"),
+    [
+        # Exactly equal is not enough.
+        ({"LEASE": "30"}, "LEASE_SECONDS must be longer"),
+        ({"REQUEST_TIMEOUT": "30", "SHUTDOWN_GRACE": "60"}, "LEASE_SECONDS must be longer"),
+        ({"DATABASE_TIMEOUT": "20", "SHUTDOWN_GRACE": "60"}, "LEASE_SECONDS must be longer"),
+        ({"RESULT_TIMEOUT": "25", "SHUTDOWN_GRACE": "60"}, "LEASE_SECONDS must be longer"),
+        ({"SHUTDOWN_GRACE": "27"}, "SHUTDOWN_GRACE_SECONDS must be longer"),
+        ({"REQUEST_TIMEOUT": "18"}, "SHUTDOWN_GRACE_SECONDS must be longer"),
+        ({"DATABASE_TIMEOUT": "18"}, "SHUTDOWN_GRACE_SECONDS must be longer"),
+        ({"CONNECT_TIMEOUT": "16"}, "CONNECT_TIMEOUT_SECONDS must not be longer"),
+    ],
+)
+def test_worker_times_must_fit_together(
+    monkeypatch: pytest.MonkeyPatch, changes: dict[str, str], named: str
+) -> None:
+    set_valid(monkeypatch)
+    for name, value in changes.items():
+        monkeypatch.setenv(f"WEBHOOK_RELAY_{name}_SECONDS", value)
+    with pytest.raises(ConfigurationError, match=named):
+        load_settings(WorkerSettings)
+
+
+def test_bad_ca_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    set_valid(monkeypatch)
+    empty = tmp_path / "empty.pem"
+    empty.touch()
+    for path in (tmp_path / "missing.pem", empty, tmp_path):
+        monkeypatch.setenv("WEBHOOK_RELAY_RECEIVER_CA_FILE", str(path))
+        with pytest.raises(ConfigurationError, match=r"RECEIVER_CA_FILE: .*PEM"):
+            load_settings(WorkerSettings)
+
+
+def test_compose_passes_the_defaults_of_the_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """compose.yaml repeats the defaults, so the two could drift apart."""
+    compose = (Path(__file__).parent.parent / "compose.yaml").read_text()
+    worker = compose[compose.index("\n  worker:\n") : compose.index("\nvolumes:\n")]
+    passed = dict(re.findall(r"(WEBHOOK_RELAY_\w+): \$\{\w+:-(.*)\}", worker))
+    assert "stop_grace_period: ${WEBHOOK_RELAY_SHUTDOWN_GRACE_SECONDS:-30}s" in worker
+    set_valid(monkeypatch)
+    defaults = load_settings(WorkerSettings)
+    for name, value in passed.items():
+        monkeypatch.setenv(name, value)
+    assert load_settings(WorkerSettings) == defaults
+    named = {name.removeprefix("WEBHOOK_RELAY_").lower() for name in passed}
+    expected = set(WorkerSettings.model_fields) - set(DatabaseSettings.model_fields)
+    assert named == expected - {"encryption_key", "receiver_ca_file"}

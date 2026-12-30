@@ -36,7 +36,8 @@ class QueueWorld:
     def __init__(self, sessions: async_sessionmaker[AsyncSession], clock: Clock) -> None:
         self.sessions = sessions
         self.clock = clock
-        self.cipher = SecretCipher(secrets.token_bytes(32))
+        self.key = secrets.token_bytes(32)
+        self.cipher = SecretCipher(self.key)
         self.secrets: dict[UUID, bytes] = {}
 
     def queue(
