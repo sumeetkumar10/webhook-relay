@@ -7,7 +7,7 @@ replay of failed deliveries and in-flight limits. It is a public portfolio proje
 The design, build order and acceptance criteria are in [docs/PLAN.md](docs/PLAN.md). Read the
 relevant section before changing behaviour. If code and plan disagree, stop and ask.
 
-**Status:** steps 1 (skeleton) and 2 (events API) are built. Steps 3 to 7 are not.
+**Status:** steps 1 (skeleton), 2 (events API) and 3 (worker) are built. Steps 4 to 7 are not.
 
 ## Stack
 
@@ -20,7 +20,7 @@ relevant section before changing behaviour. If code and plan disagree, stop and 
 
 ```bash
 uv sync                          # install dependencies
-docker compose up -d --build     # start Postgres, run migrations, start the API (needs .env)
+docker compose up -d --build     # start Postgres, run migrations, start API and worker (needs .env)
 uv run alembic upgrade head      # apply migrations by hand
 uv run webhook-relay --help      # CLI: create customers and API keys
 uv run ruff check .

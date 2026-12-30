@@ -13,6 +13,7 @@ from worker_world import running_worker, until, until_status, worker_settings
 from webhook_relay.clients.webhook import SendResult, WebhookClient
 from webhook_relay.clock import SystemClock
 from webhook_relay.crypto import SecretCipher
+from webhook_relay.errors import DatabaseUnavailableError
 from webhook_relay.ids import IdPrefix, format_id
 from webhook_relay.models import Endpoint
 from webhook_relay.services.delivery_worker import DeliveryWorker
@@ -196,6 +197,29 @@ async def test_gives_up_storing_a_result_before_the_lease_ends(
     assert len({request.headers["webhook-id"] for request in receiver.requests}) == 1
 
 
+class FailureOf:
+    """Notices when one method of the queue finds Postgres unavailable.
+
+    The log is not enough: the other loops write the same line, perhaps a moment earlier.
+    """
+
+    def __init__(self, method: str) -> None:
+        self.seen = asyncio.Event()
+        self._method = method
+
+    def watch(self, worker: DeliveryWorker) -> None:
+        real = getattr(worker._queue, self._method)
+
+        async def watched(*args: object, **kwargs: object) -> object:
+            try:
+                return await real(*args, **kwargs)
+            except DatabaseUnavailableError:
+                self.seen.set()
+                raise
+
+        setattr(worker._queue, self._method, watched)
+
+
 async def test_lost_answer_to_the_commit_of_a_result_is_harmless(
     world: QueueWorld, own_database: DatabaseSettings, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -210,11 +234,12 @@ async def test_lost_answer_to_the_commit_of_a_result_is_harmless(
         settings = worker_settings(
             behind_proxy, world, receiver.port, result_timeout_seconds=5, lease_seconds=10
         )
-        async with running_worker(settings):
+        record = FailureOf("record")
+        async with running_worker(settings, prepare=record.watch), asyncio.timeout(10):
             await until_status(world, delivery_id, "succeeded")
             before = await world.rows(delivery_id)
             # Only thaw after the worker has given up waiting for the answer.
-            await until(lambda: "Postgres is not available" in caplog.text)
+            await record.seen.wait()
             proxy.freeze_at_commit_after = None
             proxy.thaw()
             await until(lambda: "dropped a late or repeated result" in caplog.text)
@@ -223,7 +248,7 @@ async def test_lost_answer_to_the_commit_of_a_result_is_harmless(
 
 
 async def test_lost_answer_to_the_commit_of_a_claim_uses_up_an_attempt(
-    world: QueueWorld, own_database: DatabaseSettings, caplog: pytest.LogCaptureFixture
+    world: QueueWorld, own_database: DatabaseSettings
 ) -> None:
     """The worker does not know that it holds the delivery, so only the lease can free it."""
     proxy = FreezableProxy(own_database)
@@ -234,9 +259,11 @@ async def test_lost_answer_to_the_commit_of_a_claim_uses_up_an_attempt(
         behind_proxy = own_database.model_copy(
             update={"database_host": "127.0.0.1", "database_port": proxy.port}
         )
-        async with running_worker(worker_settings(behind_proxy, world, receiver.port)):
+        settings = worker_settings(behind_proxy, world, receiver.port)
+        claim = FailureOf("claim")
+        async with running_worker(settings, prepare=claim.watch), asyncio.timeout(15):
             await until_status(world, delivery_id, "in_flight")
-            await until(lambda: "Postgres is not available" in caplog.text)
+            await claim.seen.wait()
             proxy.freeze_at_commit_after = None
             proxy.thaw()
             await until_status(world, delivery_id, "succeeded")

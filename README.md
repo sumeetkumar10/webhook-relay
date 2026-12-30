@@ -4,22 +4,28 @@ A webhook delivery service, built in steps with Python, FastAPI and PostgreSQL. 
 sends an event once, and the service stores it, signs it and delivers it to each of the customer's
 endpoints, with retries and replay.
 
-**Status: step 2 of 7. It accepts and stores events, but does not deliver them yet.** What works today:
+**Status: step 3 of 7. It accepts events and delivers them.** What works today:
 
 - Creating customers and API keys, and revoking keys, from the command line
 - Registering and reading endpoints over HTTP. Each endpoint gets a signing secret, which is shown
   once and stored encrypted.
-- Sending an event over HTTP. It is stored together with one pending delivery per active endpoint, and
-  sending it again with the same idempotency key is safe.
-- Reading an event and its deliveries
+- Sending an event over HTTP. It is stored together with one delivery per active endpoint, and sending it
+  again with the same idempotency key is safe.
+- Delivering events, signed as [Standard Webhooks](https://www.standardwebhooks.com/) describes. Several
+  workers can share the work. If one crashes, another takes over when its lease expires.
+- Refusing to connect to private and internal addresses, checked again for every attempt
+- Reading an event, its deliveries and their attempts
 - Health and readiness checks
+
+**Not yet: retries.** Until step 4, one bad answer or timeout marks a delivery as `failed` for good, and it
+cannot be replayed. Only attempts that were lost with a crashed worker are repeated.
 
 The design, its trade-offs and the remaining steps are in [docs/PLAN.md](docs/PLAN.md).
 
-## Run it
+## Try it
 
-You need Docker with Compose, and [uv](https://docs.astral.sh/uv/) with Python 3.12. The devcontainer
-has all of them.
+This sends a real webhook to a small receiver on your machine, which checks its signature. You need Docker
+with Compose, and [uv](https://docs.astral.sh/uv/) with Python 3.12. The devcontainer has all of them.
 
 1. Copy the example settings, then fill in the two empty values. The file has a command for each.
 
@@ -27,11 +33,14 @@ has all of them.
    cp .env.example .env
    ```
 
-2. Install the dependencies and start Postgres, the migrations and the API.
+2. Install the dependencies and start Postgres, the migrations, the API and a worker. The first line adds
+   [compose.demo.yaml](compose.demo.yaml), which allows this one local receiver. Without it, only public
+   `https` addresses are allowed.
 
    ```bash
+   export COMPOSE_FILE=compose.yaml:compose.demo.yaml
    uv sync
-   docker compose up --build --detach --wait api
+   docker compose up --build --detach --wait api worker
    curl http://localhost:8000/readyz
    ```
 
@@ -42,16 +51,22 @@ has all of them.
    uv run webhook-relay api-keys create --customer cus_...
    ```
 
-4. Register an endpoint. The response contains its signing secret, also only once.
+4. Register the receiver as an endpoint. The response contains its signing secret, also only once.
 
    ```bash
    curl http://localhost:8000/v1/endpoints \
      -H "Authorization: Bearer whr_..." \
      -H "Content-Type: application/json" \
-     -d '{"url": "https://example.com/webhooks"}'
+     -d '{"url": "http://receiver:8080/webhooks"}'
    ```
 
-5. Send an event. The body is the payload, and `Idempotency-Key` is a name for this event that you
+5. Start the receiver with that secret, and wait until it is ready.
+
+   ```bash
+   RECEIVER_SECRET=whsec_... docker compose up --detach --wait receiver
+   ```
+
+6. Send an event. The body is the payload, and `Idempotency-Key` is a name for this event that you
    choose. If you get no answer or a `503`, send exactly the same request again: it never creates a
    second event.
 
@@ -63,15 +78,29 @@ has all of them.
      -d '{"type":"order.paid","data":{"order_id":"1001"}}'
    ```
 
-6. Read the event and its deliveries. They stay `pending`, because nothing sends them yet.
+7. See what the receiver got. It prints `verified` only if the signature is right.
 
    ```bash
-   curl http://localhost:8000/v1/events/evt_... \
-     -H "Authorization: Bearer whr_..."
+   docker compose logs receiver
+   ```
+
+   ```text
+   receiver-1  | listening on port 8080
+   receiver-1  | verified: evt_..., 48 bytes, new
+   ```
+
+8. Read the event to find its delivery, then the delivery. Its status is `succeeded`, with one attempt.
+
+   ```bash
+   curl http://localhost:8000/v1/events/evt_... -H "Authorization: Bearer whr_..."
+   curl http://localhost:8000/v1/deliveries/dlv_... -H "Authorization: Bearer whr_..."
    ```
 
 The API is described at <http://localhost:8000/docs>. `docker compose down` stops everything and keeps
-the data.
+the data. After `unset COMPOSE_FILE`, the next `docker compose up` uses the strict defaults again, and
+deliveries to the local receiver fail with `blocked_scheme`.
+
+`docker compose up --detach --scale worker=2` runs a second worker.
 
 ## Checks
 

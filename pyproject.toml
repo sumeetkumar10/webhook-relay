@@ -55,7 +55,7 @@ per-file-ignores = { "tests/test_url_policy.py" = ["RUF001"] }
 
 [tool.mypy]
 strict = true
-files = ["src", "tests", "migrations"]
+files = ["src", "tests", "migrations", "examples"]
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]

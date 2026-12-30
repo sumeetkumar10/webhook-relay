@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from webhook_relay.clock import Clock
@@ -90,6 +90,9 @@ class QueueWorld:
                 )
             )
         return endpoint_id
+
+    async def set_url(self, session: AsyncSession, endpoint_id: UUID, url: str) -> None:
+        await session.execute(update(Endpoint).where(Endpoint.id == endpoint_id).values(url=url))
 
     async def deliveries(
         self, endpoint_id: UUID, count: int = 1, *, due_in: float = 0, payload: bytes = b"{}"

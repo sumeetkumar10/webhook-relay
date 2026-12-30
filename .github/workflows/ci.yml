@@ -71,7 +71,42 @@ jobs:
       - name: Build the image
         run: docker compose build api
       - name: Start the stack
-        run: docker compose up --detach --wait api
+        run: docker compose up --detach --wait api worker
+      - name: Deliver a webhook to the demo receiver, as in README.md
+        env:
+          COMPOSE_FILE: compose.yaml:compose.demo.yaml
+        run: |
+          docker compose up --detach --wait api worker
+          cli() { docker compose exec -T api webhook-relay "$@" 2>/dev/null; }
+          customer=$(cli customers create --name "Example")
+          key=$(cli api-keys create --customer "$customer" | sed -n 's/^key: //p')
+          echo "::add-mask::$key"
+          call() {
+            path=$1
+            shift
+            curl --silent --show-error --fail --max-time 10 "http://127.0.0.1:8000$path" \
+              -H "Authorization: Bearer $key" -H "Content-Type: application/json" "$@"
+          }
+          RECEIVER_SECRET=$(call /v1/endpoints -d '{"url": "http://receiver:8080/webhooks"}' | jq -r .signing_secret)
+          echo "::add-mask::$RECEIVER_SECRET"
+          export RECEIVER_SECRET
+          docker compose up --detach --wait receiver
+          event=$(call /v1/events -H "Idempotency-Key: order-1001-paid" \
+            -d '{"type":"order.paid","data":{"order_id":"1001"}}' | jq -r .id)
+          delivery=$(call "/v1/events/$event" | jq -r '.deliveries[0].id')
+          status=pending
+          for _ in $(seq 40); do
+            status=$(call "/v1/deliveries/$delivery" | jq -r .status)
+            case $status in pending | in_flight) sleep 0.5 ;; *) break ;; esac
+          done
+          docker compose logs --no-color receiver
+          test "$status" = succeeded
+          docker compose logs --no-color receiver | grep -q "verified: $event, 48 bytes, new"
+      - name: Stop the worker cleanly
+        run: |
+          worker=$(docker compose ps --quiet worker)
+          docker compose stop worker
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$worker")" = 0
       - name: Check the user, and health while Postgres runs, hangs and stops
         run: |
           expect() {
