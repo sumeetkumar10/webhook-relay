@@ -1,6 +1,6 @@
 # webhook-relay: design and build plan
 
-**Status:** steps 1 to 3 are built. Steps 4 to 7 are not.
+**Status:** steps 1 to 4 are built. Steps 5 to 7 are not.
 
 ## Contents
 
@@ -27,6 +27,7 @@
 | Delivery | One event going to one endpoint. An event with three active endpoints has three deliveries. |
 | Attempt | One try at sending a delivery. |
 | Lease | A time-limited claim on a delivery. When it expires, another worker may take over. |
+| Generation | A number on each endpoint that goes up when it is disabled. A delivery with an older one is never sent again unless it is replayed. |
 | Fence | A number on each delivery that goes up at every handover. A write that carries an old fence changes nothing. |
 | Transport | How due deliveries reach workers: directly from Postgres, or through Kafka. |
 
@@ -143,12 +144,14 @@ constraint. Queries run at `READ COMMITTED`.
 | `id`, `customer_id` | Primary key; foreign key; `UNIQUE (customer_id, id)` for the composite foreign key below |
 | `url` | Not null, at most 2048 characters |
 | `status` | `active` or `disabled` |
+| `generation` | `bigint`, starts at 0, goes up at every disable. Added in step 4. |
 | `secret_ciphertext`, `secret_key_id` | Encrypted signing secret, and which encryption key was used |
 | `max_in_flight` | Not null, `CHECK > 0`. Added in step 5. |
 | `last_claimed_at` | Used to take turns between a customer's endpoints |
 | `created_at`, `updated_at` | |
 
-Index: `(customer_id) WHERE status = 'active'`, for fan-out and claiming.
+Indexes: `(customer_id) WHERE status = 'active'`, for fan-out and claiming, and
+`(customer_id, created_at, id)` for paging, from step 4.
 
 ### events
 
@@ -169,6 +172,7 @@ number formatting. The bytes sent would then differ from the bytes the customer 
 |---|---|
 | `id` | Primary key |
 | `customer_id`, `event_id`, `endpoint_id` | Composite foreign keys `(customer_id, event_id)` and `(customer_id, endpoint_id)`, so a delivery can never join two customers |
+| `endpoint_generation` | The generation of the endpoint when the delivery was created or last replayed. Added in step 4. |
 | `status` | `pending`, `in_flight`, `succeeded`, `failed`; step 7 adds `queued` |
 | `next_attempt_at` | When the delivery is due. While `in_flight`, still the time when it became due. Null exactly when the status is final (`succeeded` or `failed`). |
 | `fence` | `bigint`, starts at 0, goes up at every handover and never goes down |
@@ -188,9 +192,9 @@ columns and `CHECK` constraints that they need.
 
 | Index on deliveries | Used for | Step |
 |---|---|---|
-| `(endpoint_id, next_attempt_at) WHERE status = 'pending'` | Finding due deliveries per endpoint | 3 |
+| `(endpoint_id, endpoint_generation, next_attempt_at) WHERE status = 'pending'` | Finding due deliveries per endpoint, and those that a disable has stopped. Step 3 had it without the generation. | 4 |
 | `(lease_expires_at) WHERE status = 'in_flight'` | Reclaiming expired leases | 3 |
-| `(customer_id, completed_at DESC, id) WHERE status = 'failed'` | Failed list | 4 |
+| `(customer_id, completed_at, id) WHERE status = 'failed'` | Failed list, read backwards | 4 |
 | `(endpoint_id, completed_at, id) WHERE status = 'failed'` | Bulk replay, and the failed list of one endpoint | 4 |
 | `(endpoint_id) WHERE status = 'in_flight'` | Endpoint in-flight count | 5 |
 | `(customer_id) WHERE status = 'in_flight'` | Customer in-flight count | 5 |
@@ -236,8 +240,8 @@ Metrics are served on a separate internal port from step 6, not on the public AP
 
 Registering an endpoint returns `400` if the URL is not acceptable or its port is not allowed
 (section 7.8). Registering or enabling an endpoint returns `409` if the customer is already at the
-active endpoint limit. Replaying one delivery returns `409` if it is not `failed` or its endpoint is
-disabled.
+active endpoint limit. Setting the status that an endpoint already has changes nothing and returns
+`200`. Replaying one delivery returns `409` if it is not `failed` or its endpoint is disabled.
 
 Every `/v1` route returns `503` with error code `service_unavailable` if Postgres cannot be reached,
 drops the connection or does not answer in time. This includes the API key check. Errors that Postgres
@@ -246,9 +250,9 @@ reports about our own data or SQL, such as a violated constraint, are `500`.
 **Longest wait for Postgres.** One time limit (`database timeout`, 5 seconds by default) covers a
 whole transaction: waiting for a pooled connection, connecting, the pre-ping, every query and the
 commit. A connection that reaches it is closed, not reused. A `/v1` request runs at most two
-transactions, the API key check and its own work, so it spends at most 10 seconds on Postgres. If
-Postgres already hangs when the request arrives, it ends after 5 seconds. Migrations and the CLI have
-no such limit.
+transactions, the API key check and its own work, so it spends at most 10 seconds on Postgres. The
+exception is bulk replay, which has its own limit (see `replay-failed` below). If Postgres already hangs
+when the request arrives, it ends after 5 seconds. Migrations and the CLI have no such limit.
 
 **Request bodies.** Every `/v1` route with a body checks the API key first and then reads the body with
 two limits: its size (`maximum payload`, 256 KiB by default) and the time until all of it has arrived
@@ -274,7 +278,7 @@ request: if the accept transaction has not started to commit, nothing is stored.
 exist although the client never saw its signing secret. Registration has no idempotency key, so a
 blind retry can create a second endpoint, and the first one counts towards the limit and receives
 events that the client cannot verify. Clients should call `GET /v1/endpoints` before retrying. The
-secret of such an endpoint cannot be shown again; from step 4 it can be disabled.
+secret of such an endpoint cannot be shown again, but it can be disabled.
 
 ### Error codes
 
@@ -287,19 +291,24 @@ people and may change. Neither repeats what the client sent.
 
 | Status | Code | Meaning | Step |
 |---|---|---|---|
-| `400` | `bad_request` | `POST /v1/endpoints`: the body cannot be decoded | 1 |
+| `400` | `bad_request` | The body of a request about endpoints cannot be decoded | 1 |
 | `400` | `invalid_url` | The endpoint URL is not acceptable | 1 |
 | `400` | `invalid_idempotency_key` | `Idempotency-Key` is missing, malformed or repeated | 2 |
+| `400` | `invalid_parameter` | A query parameter is missing, unknown, repeated or has a wrong value | 4 |
+| `400` | `invalid_cursor` | The cursor is broken, or belongs to another list, filter or customer | 4 |
+| `400` | `invalid_failure_reason` | `replay-failed`: there is no such failure reason | 4 |
 | `400` | `invalid_payload` | The event is empty, not strict JSON in UTF-8, or nested too deep | 2 |
 | `401` | `unauthorized` | The API key is missing or wrong | 1 |
 | `404` | `not_found` | No such resource, or it belongs to another customer | 1 |
 | `405` | `method_not_allowed` | The path does not support this method | 1 |
 | `408` | `request_timeout` | The body did not arrive in time | 2 |
 | `409` | `endpoint_limit_reached` | The customer is at the active endpoint limit | 1 |
+| `409` | `endpoint_disabled` | Replay: the endpoint is disabled | 4 |
+| `409` | `delivery_not_failed` | Replay: the delivery is not `failed` | 4 |
 | `413` | `payload_too_large` | The body is over the size limit | 2 |
 | `415` | `unsupported_media_type` | The event is not `application/json`, or it is compressed | 2 |
 | `422` | `idempotency_key_reused` | The key was already used for an event with other bytes | 2 |
-| `422` | `invalid_request` | `POST /v1/endpoints`: the body has the wrong shape | 1 |
+| `422` | `invalid_request` | The body of a request about endpoints has the wrong shape | 1 |
 | `500` | `internal_error` | A mistake in the service | 1 |
 | `503` | `service_unavailable` | Postgres is unavailable or did not answer in time | 1 |
 
@@ -355,6 +364,40 @@ Content-Type: application/json
 - **No active endpoints.** The event is still accepted, with `"delivery_count": 0`. Endpoints
   registered later do not receive earlier events.
 
+### PATCH /v1/endpoints/{id}
+
+```json
+{"status": "disabled"}
+```
+
+- **Disabling** takes effect when the response arrives: no new attempt starts after it. Attempts that had
+  already started may finish, and can still succeed. All other unfinished deliveries end as `failed` with
+  `endpoint_disabled`. With a large backlog that takes some seconds, and until then they are shown as
+  `pending`. Section 7.9 explains how.
+- **Enabling** never resumes those deliveries, not even right after the disable. They can be replayed.
+- **A late failure.** An attempt that had started before the disable may fail after the endpoint was enabled
+  again. Its delivery then ends as `endpoint_disabled` too, possibly after a bulk replay has already answered
+  `has_more: false`, because it was neither failed nor waiting at that time. It is in the failed list, and a
+  later replay delivers it.
+
+### Lists: GET /v1/endpoints and GET /v1/deliveries?status=failed
+
+Endpoints come oldest first, failed deliveries newest first. `limit` is 1 to 100, and 50 if not given.
+`next_cursor` is null on the last page. Otherwise it is passed as `cursor`, with the same filter, to get the
+next page. Unknown and repeated parameters are refused, because a misspelt filter would otherwise list
+everything.
+
+**The cursor** has 44 characters: base64url of a version (1 byte), the time (8) and id (16) of the last row,
+and the first 8 bytes of a SHA-256 over the list, the customer, the filter and those values.
+
+- It is a position and not a page number. A row that stays in the list the whole time appears exactly once,
+  whatever else is replayed or fails between two pages. New failures appear in the next listing.
+- A row that commits a moment late can sort before a page that was already read. It also appears in the next
+  listing.
+- The checksum finds mistakes. It is no protection, because it holds no secret. Customers are kept apart by
+  the filter on the customer of the API key, which every query has. A forged cursor only chooses another
+  place in the caller's own list.
+
 ### POST /v1/endpoints/{id}/replay-failed
 
 The body is optional. Without it, every failed delivery of the endpoint is replayed.
@@ -373,7 +416,9 @@ The body is optional. Without it, every failed delivery of the endpoint is repla
 |---|---|
 | Endpoint active | `202` with the number of deliveries replayed by this call, which can be 0 |
 | Endpoint disabled | `409` with error code `endpoint_disabled`; nothing is replayed |
+| Endpoint disabled partway | `202` with the count so far and `has_more: true` |
 | Unknown failure reason | `400` |
+| Postgres fails partway | `503`. Finished batches stay replayed. |
 | Unknown endpoint, or another customer's | `404` |
 
 - **Bounded batches.** The call works through the failed deliveries oldest first, in short
@@ -381,7 +426,12 @@ The body is optional. Without it, every failed delivery of the endpoint is repla
   then moves its deliveries. No transaction covers the whole backlog.
 - **Bounded calls.** One call replays at most a configured number of deliveries. If more are left,
   `has_more` is `true` and the client calls again. It skips deliveries that failed after the call
-  started, so a call never replays the same delivery twice.
+  started, so a call never replays the same delivery twice. It also starts no new batch after 10 seconds.
+  With the default settings, the longest request takes 30 seconds: API key 5, body 10, batches 10 and the
+  last one 5.
+- **Right after a disable**, `has_more` is also `true` while deliveries are still being stopped, even if
+  `replayed` is 0. The client waits a second and calls again. An attempt that is still running is not
+  included (see "a late failure" above).
 - **Safe to call twice.** Only `failed` deliveries are moved, and replaying makes them `pending`.
   Two calls at once, or a retry after a lost response, therefore never replay the same failure
   twice. The second call counts only what it moved itself.
@@ -405,7 +455,7 @@ stateDiagram-v2
     in_flight --> succeeded: 2xx
     in_flight --> pending: retry, crash with attempts left, or released unsent
     in_flight --> failed: attempts used up or 410
-    pending --> failed: endpoint disabled
+    pending --> failed: endpoint disabled since
     queued --> failed: endpoint disabled
     failed --> pending: replay, single or bulk
     succeeded --> [*]
@@ -423,8 +473,8 @@ stateDiagram-v2
 | `in_flight` | `failed` | Failed, no attempts left | Attempt `failed`, `attempts_exhausted` | 3 |
 | `in_flight` | `failed` | Secret cannot be decrypted | Attempt `failed`, `secret_error` | 3 |
 | `in_flight` | `failed` | `410 Gone` | Attempt `failed`, `gone` | 4 |
-| `pending` | `failed` | Endpoint disabled | Fence +1, `endpoint_disabled` | 4 |
-| `failed` | `pending` | Replay, single or bulk; endpoint must be active | Fence +1, budget counter reset to 0, due immediately | 4 |
+| `pending` | `failed` | Endpoint was disabled since the delivery was created or last replayed. It may be active again. | Fence +1, `endpoint_disabled` | 4 |
+| `failed` | `pending` | Replay, single or bulk; endpoint must be active | Fence +1, budget counter reset to 0, current generation, due immediately | 4 |
 | `pending` | `queued` | Dispatcher picks it | Fence +1, dispatch deadline | 7 |
 | `queued` | `in_flight` | Worker starts it, fence matches | Fence +1, lease, attempt row, both counters +1 | 7 |
 | `queued` | `pending` | Dispatch deadline passed, or publish failed | Fence +1, due time unchanged, no attempt counted | 7 |
@@ -435,10 +485,9 @@ stateDiagram-v2
 - Bulk replay is the same transition as single replay, applied in batches. It moves only rows that
   are still `failed` when their batch locks them.
 - An `in_flight` delivery is not interrupted when its endpoint is disabled. If the attempt fails,
-  the delivery returns to `pending` and the sweeper then stops it with `endpoint_disabled`.
-- **Until step 4** there are no retries for completed failures: a non-2xx response goes straight
-  to `failed` with `attempts_exhausted`. Crashed attempts are already retried in step 3, after a
-  fixed delay.
+  the delivery returns to `pending` and the sweeper then stops it with `endpoint_disabled`, even if the
+  endpoint is active again by then.
+- Step 3 had no retries for completed failures, and a fixed delay after crashed attempts.
 
 ## 7. Design decisions
 
@@ -568,6 +617,17 @@ after it commits.
   order customer, endpoint, delivery. Skipping a level is allowed, going back is not. This rules
   out deadlocks between claiming, disabling, replaying and sweeping. Registering or enabling an
   endpoint also locks the customer first, which keeps the active endpoint limit exact.
+- **Who locks what.** Accepting an event takes only `KEY SHARE` locks, which conflict with none of these.
+
+  | Transaction | Customer | Endpoint | Delivery |
+  |---|---|---|---|
+  | Claim | first, skips locked | second, skips locked | third, skips locked |
+  | Register or enable an endpoint | first | second | |
+  | Disable an endpoint | | first | |
+  | Replay, one delivery or one batch | | first | second |
+  | Result or release | | | only |
+  | Reclaim, stop | | | only, skips locked |
+
 - **Lock type.** Customer and endpoint rows are locked with `FOR NO KEY UPDATE SKIP LOCKED`, and
   deliveries with `FOR UPDATE SKIP LOCKED`. A plain `FOR UPDATE` on customers or endpoints would
   block new events, because inserting rows that reference them takes a `KEY SHARE` lock.
@@ -593,7 +653,8 @@ after it commits.
 - **Connections.** A worker uses at most 5 database connections, whatever its number of send slots: one
   for claiming, one for sweeping and three for storing results. A slot holds none while it sends.
 - **Losing a lease.** The sweeper returns expired leases to the queue and raises the fence. The old
-  worker's result then matches no row and is dropped. If the lease has expired but nobody has
+  worker's result then matches no row and is dropped. The sweeper works in rounds of one batch of expired
+  leases and one batch of deliveries to stop, so that neither holds up the other or a shutdown. If the lease has expired but nobody has
   reclaimed it yet, the result is still accepted, because it is the newest one.
 - **Attempts.** The attempt row is created with the claim. A worker that dies between claiming and
   sending therefore uses up an attempt, because nobody can tell afterwards whether it sent
@@ -709,26 +770,45 @@ SSRF-safe client:
 - **Rule.** `2xx` is success. Everything else except `secret_error` is retried until the maximum number
   of attempts, then marked `failed`.
 - **Backoff.** After attempt *n* of the current budget: `min(max, base × factor^(n-1))`, plus random
-  jitter on top. With the defaults below that is 10 attempts over about 55 hours before jitter.
+  jitter on top. With the defaults below that is 10 attempts over about 55 hours before jitter. Crashed
+  attempts use the same backoff.
 - **`410 Gone`** fails the delivery at once.
 - **`Retry-After`** on `429` and `503` can only lengthen the wait:
   `max(own backoff, min(Retry-After, limit))`. The limit must be at least the longest possible
-  backoff with jitter, checked at startup. Invalid or past values are ignored.
+  backoff with jitter, checked at startup. The header comes from a stranger, so everything unusual is
+  ignored and our own backoff applies: values in the past, negative or longer than 64 bytes, dates that do
+  not exist, and repeated headers. RFC 9110 asks recipients to accept two obsolete date formats as well.
+  They are ignored too. Nothing current should send them, and ignoring them only means a normal backoff.
 - **Replay** reuses the delivery row with a fresh budget. Old attempts stay, and numbering
   continues. One delivery can be replayed, or all failed deliveries of an endpoint in batches
   (section 5).
-- **Disabled endpoints.** Disabling sets the endpoint status and moves its waiting deliveries to
-  `failed` with `endpoint_disabled`, in one transaction. An event accepted at the same moment can
-  still add a waiting delivery, and the sweeper then stops it. After the endpoint is enabled again,
-  these deliveries can be replayed. They are not resumed automatically, so enabling an endpoint
-  never releases a surprise burst of old events.
+- **Disabled endpoints.** Each disable raises the generation of the endpoint by one. A delivery carries the
+  generation that was current when it was created or last replayed, and workers claim it only if the
+  endpoint is active and both numbers are equal. So a disable changes one row, and that commit stops the
+  whole backlog. The sweeper then marks the waiting deliveries as `failed` with `endpoint_disabled`, 500 per
+  transaction.
+  - The disable and the claim lock the same endpoint row, so whatever is claimed was claimed before the
+    disable returned. "Already started" means claimed. The request normally leaves within milliseconds. A
+    worker that was frozen may still send it while enough of its lease is left, with the defaults up to 20
+    seconds after the claim.
+  - An event accepted at the same moment gets a delivery of the old generation, and is stopped too.
+  - Enabling does not change the generation. If it comes before all batches are done, new events are
+    delivered at once and the old ones are still stopped. They can be replayed. So enabling an endpoint
+    never releases a surprise burst of old events.
+  - One transaction for everything was the first plan. In a test with 100,000 waiting deliveries on a
+    2-core Codespace it took 3 to 5 seconds on an idle database, and ran into the 5 second limit every time
+    while events were being accepted. Such an endpoint could never have been disabled.
 - **Reason.** Most failures are temporary, and even a `404` or `401` is often a deployment mistake
   that someone fixes within hours.
 - **Alternatives.** Treating all `4xx` as final: loses events to short misconfigurations. A new
-  delivery row per replay: splits the history. Jitter over the whole delay: spreads load better,
+  delivery row per replay: splits the history. Refusing to enable an endpoint until everything is stopped:
+  clients have to poll, and an event that commits late is still missed. Comparing times instead of
+  generations: depends on the clocks of several hosts. Jitter over the whole delay: spreads load better,
   but allows very early retries. Bulk replay as a background job: no limit per call, but one more
   kind of work to track and recover.
 - **Trade-off.** Permanently broken endpoints keep receiving attempts until someone disables them.
+  After a disable, `pending` can be out of date for some seconds. The sweeper looks at every endpoint that
+  was ever disabled, so its search grows with their number, which has no limit.
   After a large bulk replay, new events for that endpoint wait behind the replayed ones.
 
 ### 7.10 In-flight limits in Postgres
@@ -787,16 +867,19 @@ These are starting values chosen by reasoning, not measurements. All are configu
 | Maximum attempts | 10 | With the backoff below, spans more than two days, as the spec recommends |
 | Backoff | base 10 s, factor 4, maximum 20 h | Quick first retries, then patient |
 | Jitter | 0 to 20% added | Never earlier than the plain backoff |
+| `Retry-After` length (not configurable) | 64 bytes | Longer than any real value |
 | `Retry-After` limit | 24 h | Equals the longest backoff with full jitter |
 | Claim batch | 10 | Keeps the transaction short |
 | Poll interval | 0.5 s, plus or minus half | Only when nothing is due |
 | Sweep interval | 5 s | Short compared with the lease |
-| Delay after a crashed attempt | 10 s | Until step 4 adds the backoff |
 | Send slots per worker | 50 | More than twice the customer limit |
 | In-flight limit per endpoint / customer | 5 / 20 | Two full customers cannot fill one worker |
 | Dispatch deadline (step 7) | 60 s | Long compared with the expected wait in Kafka |
 | Response bytes read | 64 KiB | The body is not used |
 | Bulk replay, per batch / per call | 500 / 10,000 | Short transactions, and calls that end in reasonable time |
+| Starting batches of a bulk replay (not configurable) | 10 s | Ends the call in time when Postgres is slow |
+| Stopping after a disable, per batch (not configurable) | 500 | Larger batches save little time and hold locks longer |
+| Page size (not configurable) | 50, at most 100 | |
 | Allowed endpoint ports | 443 | Prevents port scanning; see section 7.8 |
 
 ## 8. Failure table
@@ -811,13 +894,15 @@ same `webhook-id` twice.
 | API | During a bulk replay | Finished batches stay replayed, the open batch rolls back | Client calls again; only deliveries still `failed` are moved | No |
 | Worker | Before the claim commits | Transaction rolls back, delivery stays `pending` | Any worker claims it | No |
 | Worker | After the claim, before sending | Delivery stays `in_flight` | Lease expires, attempt `crashed`, retried with backoff or `failed` if it was the last | No |
-| Worker | While sending, or before the result commits | Outcome unknown | Same as above | Yes |
+| Worker | While sending, or before the result or the retry commits | Outcome unknown | Same as above | Yes |
+| Worker | After the result commits | Nothing is left to do | None needed | No |
 | Worker | Frozen longer than its lease | Another worker takes over; the late result fails the fence check | None needed | Yes |
 | Worker | `SIGTERM` | Releases unsent work, finishes started requests | None needed. If Postgres is also down, the lease expires. | Only if a result could not be written |
 | Worker | One of its loops ends unexpectedly | Same as `SIGTERM`, then exits with an error | Docker Compose starts it again | Only if a result could not be written |
 | Worker | Has another encryption key than the endpoint | Delivery stays `pending`, no attempt is used, a warning is logged | A worker with the right key claims it | No |
 | Worker | Cannot decrypt a damaged secret | Not sent, delivery `failed` with `secret_error` | An operator fixes the cause and replays | No |
-| Sweeper | At any point | Its batch rolls back | The next run, in any worker, repeats it | No |
+| API | During a disable or enable | The change is stored or not, never half | Client sends it again, which is safe | Not applicable |
+| Sweeper | At any point, also while stopping deliveries | Its batch rolls back | The next run, in any worker, repeats it | No |
 | Dispatcher | Before the `queued` commit | Delivery stays `pending` | Next dispatcher run | No |
 | Dispatcher | After the commit, before publishing | Delivery is `queued` without a message | Dispatch deadline passes, back to `pending`, new fence | No |
 | Dispatcher | After publishing | Nothing to do, the message is on its way | None needed | No |
@@ -992,7 +1077,8 @@ Postgres.
 - A delivery that uses up its attempts is listed as failed, and a replay delivers it with its old
   attempts still visible
 - After an endpoint is disabled and enabled again, one bulk replay call (or a few, for a large
-  backlog) makes all its stopped deliveries due again
+  backlog) makes all its stopped deliveries due again. While they are still being stopped, calls answer
+  `has_more: true`.
 - Killing a worker at any point loses no accepted event
 
 **Required tests**
@@ -1001,6 +1087,8 @@ Postgres.
 - `Retry-After`: seconds, date, invalid, past, below our backoff, above the limit
 - `410` fails at once; other `4xx` are retried
 - `SIGKILL` of a real worker process before, during and after sending
+- An attempt in flight during a disable that fails after the endpoint is enabled again, and after a bulk
+  replay answered `has_more: false`: the delivery ends in the failed list, and a later replay delivers it
 - Disable: waiting deliveries stop with `endpoint_disabled`; a started attempt finishes; an event
   accepted during the disable does not stay `pending`; replay works after enabling, and gets `409`
   before
@@ -1183,8 +1271,8 @@ If F is clearly faster than E, and E shows more empty claims, claiming per custo
 
 | # | Question | Current leaning | Decide by |
 |---|---|---|---|
-| 1 | How long are payloads kept, and do idempotency keys expire with them? | Keep everything in v1, document the growth | Before v1.0 |
-| 2 | Should `410` also disable the endpoint? Standard Webhooks recommends it. | v1 fails only that delivery; one wrong response should not stop an endpoint | Step 4 |
+| 1 | How long are payloads and attempts kept, and do idempotency keys expire with them? Replaying a delivery again and again makes its attempt list grow without a limit. | Keep everything in v1, document the growth | Before v1.0 |
+| 2 | Should `410` also disable the endpoint? Standard Webhooks recommends it. | Decided in step 4: no. v1 fails only that delivery; one wrong response should not stop an endpoint. | Decided |
 | 3 | Should endpoints that fail for days be disabled automatically? | Not in v1 | After v1.0 |
 | 4 | Should customers prove that they own an endpoint URL? | Not in v1; needed before any real public use | After v1.0 |
 | 5 | Poll for due work, or wake workers with `LISTEN/NOTIFY`? | Poll with a short, jittered interval; measure first | Step 6 |

@@ -251,3 +251,23 @@ def test_compose_passes_the_defaults_of_the_worker(monkeypatch: pytest.MonkeyPat
     named = {name.removeprefix("WEBHOOK_RELAY_").lower() for name in passed}
     expected = set(WorkerSettings.model_fields) - set(DatabaseSettings.model_fields)
     assert named == expected - {"encryption_key", "receiver_ca_file"}
+
+
+def test_compose_passes_the_defaults_of_the_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    compose = (Path(__file__).parent.parent / "compose.yaml").read_text()
+    api = compose[compose.index("\n  api:\n") : compose.index("\n  worker:\n")]
+    passed = dict(re.findall(r"(WEBHOOK_RELAY_\w+): \$\{\w+:-(.*)\}", api))
+    set_valid(monkeypatch)
+    defaults = load_settings(ApiSettings)
+    for name, value in passed.items():
+        monkeypatch.setenv(name, value)
+    assert load_settings(ApiSettings) == defaults
+    named = {name.removeprefix("WEBHOOK_RELAY_").lower() for name in passed}
+    expected = set(ApiSettings.model_fields) - set(DatabaseSettings.model_fields)
+    assert named == expected - {"encryption_key"}
+
+
+def test_short_retries_are_only_in_the_demo() -> None:
+    root = Path(__file__).parent.parent
+    assert "WEBHOOK_RELAY_BACKOFF_BASE_SECONDS: 1\n" in (root / "compose.demo.yaml").read_text()
+    assert "WEBHOOK_RELAY_BACKOFF_BASE_SECONDS=10\n" in (root / ".env.example").read_text()

@@ -94,14 +94,31 @@ jobs:
           event=$(call /v1/events -H "Idempotency-Key: order-1001-paid" \
             -d '{"type":"order.paid","data":{"order_id":"1001"}}' | jq -r .id)
           delivery=$(call "/v1/events/$event" | jq -r '.deliveries[0].id')
-          status=pending
-          for _ in $(seq 40); do
-            status=$(call "/v1/deliveries/$delivery" | jq -r .status)
-            case $status in pending | in_flight) sleep 0.5 ;; *) break ;; esac
-          done
-          docker compose logs --no-color receiver
-          test "$status" = succeeded
+          expect_status() {
+            status=pending
+            for _ in $(seq 60); do
+              status=$(call "/v1/deliveries/$1" | jq -r .status)
+              case $status in pending | in_flight) sleep 0.5 ;; *) break ;; esac
+            done
+            docker compose logs --no-color receiver
+            test "$status" = "$2"
+          }
+          expect_status "$delivery" succeeded
           docker compose logs --no-color receiver | grep -q "verified: $event, 48 bytes, new"
+          # The receiver fails, is repaired, and gets the event through a replay.
+          RECEIVER_STATUS=500 docker compose up --detach --wait receiver
+          event=$(call /v1/events -H "Idempotency-Key: order-1002-paid" \
+            -d '{"type":"order.paid","data":{"order_id":"1002"}}' | jq -r .id)
+          delivery=$(call "/v1/events/$event" | jq -r '.deliveries[0].id')
+          expect_status "$delivery" failed
+          test "$(docker compose logs --no-color receiver | grep -c "verified: $event, 48 bytes, answering 500")" = 3
+          test "$(call "/v1/deliveries?status=failed" | jq -r '.deliveries[] | "\(.id) \(.failure_reason)"')" \
+            = "$delivery attempts_exhausted"
+          docker compose up --detach --wait receiver
+          call "/v1/deliveries/$delivery/replay" -X POST > /dev/null
+          expect_status "$delivery" succeeded
+          test "$(call "/v1/deliveries/$delivery" | jq -c '[.attempts[].outcome]')" \
+            = '["failed","failed","failed","succeeded"]'
       - name: Stop the worker cleanly
         run: |
           worker=$(docker compose ps --quiet worker)
