@@ -100,6 +100,11 @@ class WorkerProcess:
     def terminate(self) -> None:
         self.process.send_signal(signal.SIGTERM)
 
+    async def kill(self) -> None:
+        """SIGKILL: the process gets no chance to clean up."""
+        self.process.kill()
+        assert await self.process.wait() == -signal.SIGKILL
+
     async def exit_code(self, seconds: float) -> int:
         async with asyncio.timeout(seconds):
             return await self.process.wait()

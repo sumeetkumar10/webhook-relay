@@ -1,110 +1,316 @@
-"""Several workers do random things to the same deliveries. Afterwards, the tables must add up."""
+"""Workers, disables, enables, replays and new events at random, all at once, on the same tables.
+
+A trigger that exists only here writes down every change of a delivery. So the test sees not only
+that the tables add up at the end, but also that every single step was allowed.
+"""
 
 import asyncio
 import random
 from collections import Counter
+from dataclasses import dataclass
 from uuid import UUID
 
 from queue_world import QueueWorld, queue_world, retry_policy
 from sqlalchemy import select, text
 
 from webhook_relay.clock import SystemClock
+from webhook_relay.database import Database
+from webhook_relay.errors import DeliveryNotFailedError, EndpointDisabledError
 from webhook_relay.models import Attempt, Delivery, ErrorType
 from webhook_relay.repositories.queue import Claim
+from webhook_relay.services.endpoints import EndpointService
+from webhook_relay.services.events import EventService
 from webhook_relay.services.queue import DeliveryQueue
+from webhook_relay.services.replay import ReplayService
 from webhook_relay.settings import DatabaseSettings
+from webhook_relay.url_policy import UrlPolicy
 
 SEED = 20261230
 WORKERS = 5
 LEASE_SECONDS = 0.15
-MAX_ATTEMPTS = 4
+MAX_ATTEMPTS = 3
+CUSTOMERS, ENDPOINTS, BACKLOG = 3, 2, 30
+# How often each of these happens at random moments.
+EVENTS, SWITCHES, SINGLE_REPLAYS, BULK_REPLAYS = 40, 60, 200, 60
+
+CHANGE_LOG = (
+    """
+CREATE TABLE changes (
+    number bigserial PRIMARY KEY, delivery_id uuid, before text, after text, reason text,
+    fence bigint, total int, budget int, budget_after int,
+    generation bigint, endpoint_generation bigint, endpoint_status text
+)
+""",
+    """
+CREATE FUNCTION note_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO changes (delivery_id, before, after, reason, fence, total, budget, budget_after,
+        generation, endpoint_generation, endpoint_status)
+    SELECT NEW.id, OLD.status, NEW.status, NEW.failure_reason, NEW.fence - OLD.fence,
+        NEW.attempts_total - OLD.attempts_total, NEW.attempts_in_budget - OLD.attempts_in_budget,
+        NEW.attempts_in_budget, NEW.endpoint_generation, e.generation, e.status
+    FROM endpoints e WHERE e.id = NEW.endpoint_id;
+    RETURN NULL;
+END $$
+""",
+    "CREATE TRIGGER note_change AFTER UPDATE ON deliveries FOR EACH ROW"
+    " EXECUTE FUNCTION note_change()",
+)
 
 
-class Tally:
-    """What the workers were told, to compare with what is stored."""
+@dataclass(frozen=True)
+class Change:
+    delivery_id: UUID
+    before: str
+    after: str
+    reason: str | None
+    fence: int
+    total: int
+    budget: int
+    budget_after: int
+    generation: int
+    endpoint_generation: int
+    endpoint_status: str
 
-    def __init__(self) -> None:
-        self.actions: Counter[str] = Counter()
-        self.successes: Counter[UUID] = Counter()
-        self.releases: Counter[UUID] = Counter()
-        self.late_results_dropped = 0
+    def name(self) -> str:
+        """Which row of the table in PLAN.md section 6 this is. Fails if there is none."""
+        is_current = self.generation == self.endpoint_generation
+        is_active = self.endpoint_status == "active"
+        counts = (self.fence, self.total, self.budget)
+        match self.before, self.after, self.reason:
+            case "pending", "in_flight", None if counts == (1, 1, 1) and is_active and is_current:
+                return "claim"
+            case "in_flight", "succeeded", None if counts == (0, 0, 0):
+                return "success"
+            case "in_flight", "pending", None if counts == (1, -1, -1):
+                return "release"
+            case "in_flight", "pending", None if counts == (1, 0, 0):
+                return "crash, retried"
+            case "in_flight", "pending", None if counts == (0, 0, 0):
+                return "failure, retried"
+            case "in_flight", "failed", "attempts_exhausted" if counts == (1, 0, 0):
+                return "crash, final"
+            case "in_flight", "failed", "attempts_exhausted" if counts == (0, 0, 0):
+                return "failure, final"
+            case "in_flight", "failed", "gone" if counts == (0, 0, 0):
+                return "gone"
+            case "pending", "failed", "endpoint_disabled" if counts == (1, 0, 0) and not is_current:
+                return "stop"
+            case "failed", "pending", None if (
+                counts[:2] == (1, 0) and self.budget_after == 0 and is_active and is_current
+            ):
+                return "replay"
+        raise AssertionError(f"This is not allowed: {self}")
 
 
-async def handle(queue: DeliveryQueue, claim: Claim, action: str, tally: Tally) -> None:
-    tally.actions[action] += 1
-    match action:
-        case "crash":
-            return
-        case "release":
-            if await queue.release(claim):
-                tally.releases[claim.delivery_id] += 1
-            return
-        case "late":
-            # Past the lease, so that sweepers, new claims and this result all race.
-            await asyncio.sleep(LEASE_SECONDS * 1.3)
-    error_type = ErrorType.TIMEOUT if action == "failure" else None
-    if await queue.record(claim, status_code=None, error_type=error_type, duration_ms=1):
-        tally.successes[claim.delivery_id] += error_type is None
-    else:
-        tally.late_results_dropped += 1
+class Stress:
+    def __init__(self, world: QueueWorld) -> None:
+        self.world = world
+        self.database = Database(world.sessions, 5)
+        self.endpoints = EndpointService(
+            self.database,
+            world.clock,
+            world.cipher,
+            UrlPolicy(frozenset({443}), frozenset()),
+            max_active=100,
+        )
+        self.replays = ReplayService(self.database, world.clock, batch_size=7, call_limit=20)
+        self.owners: dict[UUID, UUID] = {}
+        self.calm = asyncio.Event()
+        # What the callers were told, to compare with what is stored.
+        self.told: Counter[str] = Counter()
+        # Accepted events with the number of their deliveries.
+        self.accepted: dict[UUID, int] = {}
 
+    def queue(self) -> DeliveryQueue:
+        return self.world.queue(
+            policy=retry_policy(max_attempts=MAX_ATTEMPTS, base_seconds=0.01, factor=1),
+            lease_seconds=LEASE_SECONDS,
+        )
 
-async def work(world: QueueWorld, chance: random.Random, tally: Tally) -> None:
-    queue = world.queue(
-        policy=retry_policy(max_attempts=MAX_ATTEMPTS, base_seconds=0.01, factor=1),
-        lease_seconds=LEASE_SECONDS,
-    )
-    async with asyncio.TaskGroup() as tasks:
-        while True:
-            if chance.random() < 0.3:
-                await queue.sweep()
-            for item in await queue.claim(chance.randint(1, 6)) or []:
-                (action,) = chance.choices(
-                    ["success", "failure", "crash", "release", "late"], [40, 5, 20, 15, 20]
-                )
-                tasks.create_task(handle(queue, item.claim, action, tally))
-            await asyncio.sleep(chance.uniform(0, 0.01))
-            async with world.sessions() as session:
-                unfinished = select(Delivery.id).where(Delivery.completed_at.is_(None)).limit(1)
-                if await session.scalar(unfinished) is None:
+    async def work(self, chance: random.Random) -> None:
+        """A worker that succeeds, fails, crashes, gives back and is late. Once it is calm, it only
+        succeeds, and ends when nothing is left."""
+        queue = self.queue()
+        async with asyncio.TaskGroup() as tasks:
+            while True:
+                if chance.random() < 0.3 or self.calm.is_set():
+                    swept = await queue.sweep()
+                    self.told["stop"] += len(swept.stopped)
+                for item in await queue.claim(chance.randint(1, 6)) or []:
+                    actions = ["success", "failure", "gone", "crash", "release", "late"]
+                    (action,) = chance.choices(actions, [15, 35, 5, 15, 10, 20])
+                    if self.calm.is_set():
+                        action = "success"
+                    fails = action == "failure" or (action == "late" and chance.random() < 0.5)
+                    tasks.create_task(self.handle(queue, item.claim, action, fails))
+                await asyncio.sleep(chance.uniform(0, 0.01))
+                if self.calm.is_set() and await self.is_finished():
                     return
+
+    async def handle(self, queue: DeliveryQueue, claim: Claim, action: str, fails: bool) -> None:
+        match action:
+            case "crash":
+                return
+            case "release":
+                released = await queue.release(claim)
+                self.told["release"] += released
+                return
+            case "late":
+                # Past the lease, so that sweepers, new claims and this result all race.
+                await asyncio.sleep(LEASE_SECONDS * 1.3)
+        status_code = 410 if action == "gone" else 500 if fails else 200
+        error_type = None if status_code == 200 else ErrorType.HTTP_STATUS
+        if await queue.record(claim, status_code=status_code, error_type=error_type, duration_ms=1):
+            self.told["success"] += status_code == 200
+        else:
+            self.told["dropped"] += 1
+
+    async def accept(self, chance: random.Random) -> None:
+        events = EventService(self.database, self.world.clock)
+        for number in range(EVENTS):
+            customer_id = chance.choice(list(self.owners.values()))
+            event = await events.accept(customer_id, f"stress-{number}", b"{}")
+            self.accepted[event.id] = event.delivery_count
+            await asyncio.sleep(chance.uniform(0, 0.1))
+
+    async def switch(self, chance: random.Random) -> None:
+        for _ in range(SWITCHES):
+            endpoint_id, customer_id = chance.choice(list(self.owners.items()))
+            if chance.random() < 0.5:
+                await self.endpoints.disable(customer_id, endpoint_id)
+                self.told["disable"] += 1
+            else:
+                await self.endpoints.enable(customer_id, endpoint_id)
+            await asyncio.sleep(chance.uniform(0, 0.06))
+
+    async def replay_one(self, chance: random.Random) -> None:
+        for _ in range(SINGLE_REPLAYS):
+            async with self.world.sessions() as session:
+                rows = (await session.execute(select(Delivery.id, Delivery.customer_id))).all()
+                failed = (
+                    await session.execute(
+                        select(Delivery.id, Delivery.customer_id).where(Delivery.status == "failed")
+                    )
+                ).all()
+            # Mostly one that is failed, or was a moment ago.
+            delivery_id, customer_id = chance.choice(
+                failed if failed and chance.random() < 0.8 else rows
+            )
+            try:
+                await self.replays.replay(customer_id, delivery_id)
+                self.told["replay"] += 1
+            except (DeliveryNotFailedError, EndpointDisabledError) as error:
+                self.told[type(error).__name__] += 1
+            await asyncio.sleep(chance.uniform(0, 0.01))
+
+    async def replay_all(self, chance: random.Random) -> None:
+        for _ in range(BULK_REPLAYS):
+            endpoint_id, customer_id = chance.choice(list(self.owners.items()))
+            try:
+                done = await self.replays.replay_failed(
+                    customer_id, endpoint_id, chance.choice([None, None, "endpoint_disabled"])
+                )
+                self.told["replay"] += done.replayed
+                self.told["bulk"] += done.replayed > 0
+            except EndpointDisabledError:
+                pass
+            await asyncio.sleep(chance.uniform(0, 0.06))
+
+    async def is_finished(self) -> bool:
+        async with self.world.sessions() as session:
+            unfinished = select(Delivery.id).where(Delivery.status != "succeeded").limit(1)
+            return await session.scalar(unfinished) is None
+
+    async def calm_down(self) -> None:
+        """Enable everything and replay until nothing is failed or being stopped any more."""
+        self.calm.set()
+        for endpoint_id, customer_id in self.owners.items():
+            await self.endpoints.enable(customer_id, endpoint_id)
+        while not await self.is_finished():
+            for endpoint_id, customer_id in self.owners.items():
+                done = await self.replays.replay_failed(customer_id, endpoint_id, None)
+                self.told["replay"] += done.replayed
+            await asyncio.sleep(0.02)
 
 
 async def test_random_work_keeps_the_tables_consistent(own_database: DatabaseSettings) -> None:
     chance = random.Random(SEED)
-    tally = Tally()
     async with queue_world(own_database, SystemClock()) as world:
-        for _ in range(4):
+        stress = Stress(world)
+        for _ in range(CUSTOMERS):
             customer_id = await world.customer()
-            for _ in range(2):
-                await world.deliveries(await world.endpoint(customer_id), 40)
-        # A deadlock would end one of these with an error, which fails the test.
-        async with asyncio.timeout(30), asyncio.TaskGroup() as workers:
+            for _ in range(ENDPOINTS):
+                endpoint_id = await world.endpoint(customer_id)
+                stress.owners[endpoint_id] = customer_id
+                await world.deliveries(endpoint_id, BACKLOG)
+        async with world.sessions.begin() as session:
+            connection = await session.connection()
+            for statement in CHANGE_LOG:
+                await connection.exec_driver_sql(statement)
+
+        def source() -> random.Random:
+            return random.Random(chance.random())
+
+        # A deadlock or any other error in one of these ends the test.
+        async with asyncio.timeout(60), asyncio.TaskGroup() as workers:
             for _ in range(WORKERS):
-                workers.create_task(work(world, random.Random(chance.random()), tally))
+                workers.create_task(stress.work(source()))
+            async with asyncio.TaskGroup() as others:
+                for task in (stress.accept, stress.switch, stress.replay_one, stress.replay_all):
+                    others.create_task(task(source()))
+            await stress.calm_down()
+
         async with world.sessions() as session:
             deliveries = (await session.scalars(select(Delivery))).all()
             attempts = (
                 await session.scalars(select(Attempt).order_by(Attempt.attempt_number))
             ).all()
+            rows = await session.execute(
+                text(
+                    "SELECT delivery_id, before, after, reason, fence, total, budget, budget_after,"
+                    " generation, endpoint_generation, endpoint_status FROM changes ORDER BY number"
+                )
+            )
+            changes = [Change(*row) for row in rows]
             deadlocks = await session.scalar(
                 text("SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()")
             )
     assert deadlocks == 0
-    # Every kind of event really happened, or the test would prove little.
-    assert all(tally.actions[action] >= 10 for action in ("success", "crash", "release", "late"))
-    assert tally.late_results_dropped > 0
-    assert len(deliveries) == 320
-    assert {delivery.status for delivery in deliveries} == {"succeeded", "failed"}
-    assert max(tally.successes.values()) == 1
+    names = Counter(change.name() for change in changes)
+    # Everything really happened, or the test would prove little.
+    kinds = ["claim", "success", "release", "crash, retried", "crash, final", "failure, retried"]
+    kinds += ["failure, final", "gone", "stop", "replay"]
+    assert set(names) == set(kinds)
+    assert min(names.values()) >= 5, names
+    for kind in ("dropped", "bulk", "disable", "DeliveryNotFailedError", "EndpointDisabledError"):
+        assert stress.told[kind] >= 5, stress.told
+    # Whoever caused a change was told so, exactly once.
+    for name in ("success", "release", "stop", "replay"):
+        assert stress.told[name] == names[name], name
+
+    # No accepted event is lost, and everything has arrived in the end.
+    assert len(stress.accepted) == EVENTS
+    stored = Counter(delivery.event_id for delivery in deliveries)
+    assert all(stored[event_id] == count for event_id, count in stress.accepted.items())
+    expected = CUSTOMERS * ENDPOINTS * BACKLOG + sum(stress.accepted.values())
+    assert len(deliveries) == expected
+    assert {delivery.status for delivery in deliveries} == {"succeeded"}
     for delivery in deliveries:
         own = [attempt for attempt in attempts if attempt.delivery_id == delivery.id]
+        history = [change for change in changes if change.delivery_id == delivery.id]
+        steps = [change.name() for change in history]
         outcomes = Counter(attempt.outcome for attempt in own)
+        count = Counter(steps)
         assert [attempt.attempt_number for attempt in own] == list(range(1, len(own) + 1))
-        assert delivery.attempts_total == delivery.attempts_in_budget == len(own) <= MAX_ATTEMPTS
+        assert delivery.attempts_total == len(own) == count["claim"] - count["release"]
         assert outcomes["in_progress"] == 0
-        assert outcomes["succeeded"] == (delivery.status == "succeeded")
-        assert outcomes["succeeded"] == tally.successes[delivery.id]
-        # Every claim, reclaim and release raised the fence by one, and nothing else did.
-        handovers = len(own) + outcomes["crashed"] + 2 * tally.releases[delivery.id]
-        assert delivery.fence == handovers
+        assert outcomes["succeeded"] == count["success"] == 1
+        assert outcomes["crashed"] == count["crash, retried"] + count["crash, final"]
+        assert outcomes["failed"] == (
+            count["failure, retried"] + count["failure, final"] + count["gone"]
+        )
+        last_replay = max((n for n, step in enumerate(steps, 1) if step == "replay"), default=0)
+        since = Counter(steps[last_replay:])
+        assert delivery.attempts_in_budget == since["claim"] - since["release"] <= MAX_ATTEMPTS
+        assert delivery.fence == sum(change.fence for change in history)
