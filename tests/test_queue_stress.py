@@ -5,6 +5,7 @@ that the tables add up at the end, but also that every single step was allowed.
 """
 
 import asyncio
+import itertools
 import random
 from collections import Counter
 from dataclasses import dataclass
@@ -30,8 +31,12 @@ WORKERS = 5
 LEASE_SECONDS = 0.15
 MAX_ATTEMPTS = 3
 CUSTOMERS, ENDPOINTS, BACKLOG = 3, 2, 30
-# How often each of these happens at random moments.
-EVENTS, SWITCHES, SINGLE_REPLAYS, BULK_REPLAYS = 40, 60, 200, 60
+# The random phase goes on until this many events were accepted and everything below has happened
+# this often. A fixed number of rounds would depend on the speed of the machine.
+EVENTS, OFTEN = 60, 5
+CHANGES = ["claim", "success", "release", "crash, retried", "crash, final", "failure, retried"]
+CHANGES += ["failure, final", "gone", "stop", "replay"]
+ANSWERS = ["dropped", "bulk", "disable", "DeliveryNotFailedError", "EndpointDisabledError"]
 
 CHANGE_LOG = (
     """
@@ -116,6 +121,9 @@ class Stress:
         )
         self.replays = ReplayService(self.database, world.clock, batch_size=7, call_limit=20)
         self.owners: dict[UUID, UUID] = {}
+        # The random phase is over.
+        self.enough = asyncio.Event()
+        # Everything is enabled again, and workers only succeed.
         self.calm = asyncio.Event()
         # What the callers were told, to compare with what is stored.
         self.told: Counter[str] = Counter()
@@ -168,14 +176,16 @@ class Stress:
 
     async def accept(self, chance: random.Random) -> None:
         events = EventService(self.database, self.world.clock)
-        for number in range(EVENTS):
+        for number in itertools.count():
+            if self.enough.is_set():
+                return
             customer_id = chance.choice(list(self.owners.values()))
             event = await events.accept(customer_id, f"stress-{number}", b"{}")
             self.accepted[event.id] = event.delivery_count
             await asyncio.sleep(chance.uniform(0, 0.1))
 
     async def switch(self, chance: random.Random) -> None:
-        for _ in range(SWITCHES):
+        while not self.enough.is_set():
             endpoint_id, customer_id = chance.choice(list(self.owners.items()))
             if chance.random() < 0.5:
                 await self.endpoints.disable(customer_id, endpoint_id)
@@ -185,7 +195,7 @@ class Stress:
             await asyncio.sleep(chance.uniform(0, 0.06))
 
     async def replay_one(self, chance: random.Random) -> None:
-        for _ in range(SINGLE_REPLAYS):
+        while not self.enough.is_set():
             async with self.world.sessions() as session:
                 rows = (await session.execute(select(Delivery.id, Delivery.customer_id))).all()
                 failed = (
@@ -205,7 +215,7 @@ class Stress:
             await asyncio.sleep(chance.uniform(0, 0.01))
 
     async def replay_all(self, chance: random.Random) -> None:
-        for _ in range(BULK_REPLAYS):
+        while not self.enough.is_set():
             endpoint_id, customer_id = chance.choice(list(self.owners.items()))
             try:
                 done = await self.replays.replay_failed(
@@ -216,6 +226,26 @@ class Stress:
             except EndpointDisabledError:
                 pass
             await asyncio.sleep(chance.uniform(0, 0.06))
+
+    async def read_changes(self) -> list[Change]:
+        query = text(
+            "SELECT delivery_id, before, after, reason, fence, total, budget, budget_after,"
+            " generation, endpoint_generation, endpoint_status FROM changes ORDER BY number"
+        )
+        async with self.world.sessions() as session:
+            return [Change(*row) for row in await session.execute(query)]
+
+    async def watch(self, _: random.Random) -> None:
+        """End the random phase once everything has really happened."""
+        while not self.enough.is_set():
+            await asyncio.sleep(0.2)
+            names = Counter(change.name() for change in await self.read_changes())
+            if (
+                len(self.accepted) >= EVENTS
+                and all(names[name] >= OFTEN for name in CHANGES)
+                and all(self.told[name] >= OFTEN for name in ANSWERS)
+            ):
+                self.enough.set()
 
     async def is_finished(self) -> bool:
         async with self.world.sessions() as session:
@@ -257,7 +287,13 @@ async def test_random_work_keeps_the_tables_consistent(own_database: DatabaseSet
             for _ in range(WORKERS):
                 workers.create_task(stress.work(source()))
             async with asyncio.TaskGroup() as others:
-                for task in (stress.accept, stress.switch, stress.replay_one, stress.replay_all):
+                for task in (
+                    stress.accept,
+                    stress.switch,
+                    stress.replay_one,
+                    stress.replay_all,
+                    stress.watch,
+                ):
                     others.create_task(task(source()))
             await stress.calm_down()
 
@@ -266,31 +302,17 @@ async def test_random_work_keeps_the_tables_consistent(own_database: DatabaseSet
             attempts = (
                 await session.scalars(select(Attempt).order_by(Attempt.attempt_number))
             ).all()
-            rows = await session.execute(
-                text(
-                    "SELECT delivery_id, before, after, reason, fence, total, budget, budget_after,"
-                    " generation, endpoint_generation, endpoint_status FROM changes ORDER BY number"
-                )
-            )
-            changes = [Change(*row) for row in rows]
             deadlocks = await session.scalar(
                 text("SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()")
             )
+        changes = await stress.read_changes()
     assert deadlocks == 0
     names = Counter(change.name() for change in changes)
-    # Everything really happened, or the test would prove little.
-    kinds = ["claim", "success", "release", "crash, retried", "crash, final", "failure, retried"]
-    kinds += ["failure, final", "gone", "stop", "replay"]
-    assert set(names) == set(kinds)
-    assert min(names.values()) >= 5, names
-    for kind in ("dropped", "bulk", "disable", "DeliveryNotFailedError", "EndpointDisabledError"):
-        assert stress.told[kind] >= 5, stress.told
     # Whoever caused a change was told so, exactly once.
     for name in ("success", "release", "stop", "replay"):
         assert stress.told[name] == names[name], name
 
     # No accepted event is lost, and everything has arrived in the end.
-    assert len(stress.accepted) == EVENTS
     stored = Counter(delivery.event_id for delivery in deliveries)
     assert all(stored[event_id] == count for event_id, count in stress.accepted.items())
     expected = CUSTOMERS * ENDPOINTS * BACKLOG + sum(stress.accepted.values())
