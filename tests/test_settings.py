@@ -138,6 +138,17 @@ def test_body_limits(monkeypatch: pytest.MonkeyPatch) -> None:
                 load_settings(ApiSettings)
 
 
+def test_replay_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    set_valid(monkeypatch)
+    settings = load_settings(ApiSettings)
+    assert (settings.replay_batch_size, settings.replay_call_limit) == (500, 10_000)
+    monkeypatch.setenv("WEBHOOK_RELAY_REPLAY_CALL_LIMIT", "500")
+    load_settings(ApiSettings)
+    monkeypatch.setenv("WEBHOOK_RELAY_REPLAY_CALL_LIMIT", "499")
+    with pytest.raises(ConfigurationError, match="REPLAY_BATCH_SIZE must not be more"):
+        load_settings(ApiSettings)
+
+
 def test_worker_defaults_fit_together(monkeypatch: pytest.MonkeyPatch) -> None:
     set_valid(monkeypatch)
     settings = load_settings(WorkerSettings)

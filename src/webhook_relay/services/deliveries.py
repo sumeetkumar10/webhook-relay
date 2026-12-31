@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal, cast
+from typing import Literal, cast, get_args
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -60,6 +60,12 @@ class DeliveryService:
             return DeliveryDetails(to_info(delivery), [_to_attempt_info(row) for row in found])
 
         return await self._database.transaction(read)
+
+
+def parse_failure_reason(text: str) -> FailureReason | None:
+    """Return the reason, or None if there is no such reason."""
+    known: tuple[FailureReason, ...] = get_args(FailureReason.__value__)
+    return next((reason for reason in known if reason == text), None)
 
 
 def to_info(delivery: Delivery) -> DeliveryInfo:

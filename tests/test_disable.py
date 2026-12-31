@@ -2,89 +2,28 @@
 
 import asyncio
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from conftest import TestCustomer, api_settings, create_customer, running_client, send_event
-from queue_world import (
-    LEASE_SECONDS,
-    ManualClock,
-    QueueWorld,
-    claim_one,
-    queue_world,
-    retry_policy,
-    sweep,
-)
-from sqlalchemy import func, select, text
+from conftest import create_customer
+from queue_world import LEASE_SECONDS, claim_one, retry_policy, sweep
+from service_world import Service, fail, running_service
+from sqlalchemy import text
 
-from webhook_relay.api.app import create_app
-from webhook_relay.ids import IdPrefix, format_id, parse_id
-from webhook_relay.models import Delivery, Endpoint, ErrorType
+from webhook_relay.ids import IdPrefix, format_id
+from webhook_relay.models import Endpoint
 from webhook_relay.repositories import customers, deliveries
-from webhook_relay.repositories.queue import STOP_BATCH, Claim
-from webhook_relay.services.queue import DeliveryQueue
+from webhook_relay.repositories.queue import STOP_BATCH
 from webhook_relay.settings import DatabaseSettings
 
 LIMIT = 3
 
 
-@dataclass(frozen=True)
-class Service:
-    """The API and the queue of a worker, on the same database and clock."""
-
-    world: QueueWorld
-    client: httpx.AsyncClient
-    customer: TestCustomer
-    clock: ManualClock
-
-    async def set_status(
-        self, endpoint_id: UUID, status: str, customer: TestCustomer | None = None
-    ) -> httpx.Response:
-        return await self.client.patch(
-            f"/v1/endpoints/{format_id(IdPrefix.ENDPOINT, endpoint_id)}",
-            json={"status": status},
-            headers=(customer or self.customer).auth,
-        )
-
-    async def endpoint(self, status: str = "active") -> UUID:
-        return await self.world.endpoint(self.customer.id, status=status)
-
-    async def accept(self, key: str) -> UUID:
-        """Send an event through the API. Returns its only delivery."""
-        accepted = await send_event(self.client, self.customer, key)
-        event_id = parse_id(IdPrefix.EVENT, accepted.json()["id"])
-        async with self.world.sessions() as session:
-            return (
-                await session.scalars(select(Delivery.id).where(Delivery.event_id == event_id))
-            ).one()
-
-    async def count(self, **conditions: object) -> int:
-        query = select(func.count()).select_from(Delivery).filter_by(**conditions)
-        async with self.world.sessions() as session:
-            return (await session.scalars(query)).one()
-
-    async def count_active(self) -> int:
-        query = select(func.count()).where(
-            Endpoint.customer_id == self.customer.id, Endpoint.status == "active"
-        )
-        async with self.world.sessions() as session:
-            return (await session.scalars(query)).one()
-
-
 @pytest.fixture
 async def service(own_database: DatabaseSettings) -> AsyncIterator[Service]:
-    clock = ManualClock()
-    app = create_app(api_settings(own_database, max_active_endpoints=LIMIT), clock)
-    async with queue_world(own_database, clock) as world, running_client(app) as client:
-        yield Service(world, client, await create_customer(world.sessions), clock)
-
-
-async def fail(queue: DeliveryQueue, claim: Claim) -> bool:
-    return await queue.record(
-        claim, status_code=500, error_type=ErrorType.HTTP_STATUS, duration_ms=1
-    )
+    async with running_service(own_database, max_active_endpoints=LIMIT) as service:
+        yield service
 
 
 async def test_waiting_deliveries_are_stopped(service: Service) -> None:

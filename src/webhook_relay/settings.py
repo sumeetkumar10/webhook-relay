@@ -87,6 +87,15 @@ class ApiSettings(ServiceSettings):
     body_timeout_seconds: Seconds = 10.0
     readiness_timeout_seconds: Seconds = 2.0
     shutdown_timeout_seconds: Seconds = 5.0
+    # Deliveries in one transaction, and in one call, of a bulk replay.
+    replay_batch_size: Annotated[int, Field(ge=1, le=1000)] = 500
+    replay_call_limit: Annotated[int, Field(ge=1, le=100_000)] = 10_000
+
+    @model_validator(mode="after")
+    def _check_replay(self) -> Self:
+        if self.replay_batch_size > self.replay_call_limit:
+            raise ValueError("REPLAY_BATCH_SIZE must not be more than REPLAY_CALL_LIMIT")
+        return self
 
 
 class WorkerSettings(ServiceSettings):

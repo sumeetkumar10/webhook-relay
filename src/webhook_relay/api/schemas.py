@@ -63,14 +63,29 @@ class AttemptResponse(BaseModel):
     finished_at: datetime | None
 
 
-class DeliveryDetailsResponse(DeliveryResponse):
+class DeliverySummaryResponse(DeliveryResponse):
     event_id: str
     failure_reason: (
         Literal["attempts_exhausted", "secret_error", "gone", "endpoint_disabled"] | None
     )
     updated_at: datetime
     completed_at: datetime | None
+
+
+class DeliveryDetailsResponse(DeliverySummaryResponse):
     attempts: list[AttemptResponse]
+
+
+class ReplayFailedRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+    # Not a Literal, because an unknown reason has its own error code.
+    failure_reason: str | None = None
+
+
+class ReplayFailedResponse(BaseModel):
+    replayed: int
+    has_more: bool
 
 
 class EventResponse(EventAcceptedResponse):

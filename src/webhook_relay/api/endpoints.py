@@ -10,6 +10,7 @@ from webhook_relay.api.dependencies import (
     ServicesDep,
     documented_bearer,
 )
+from webhook_relay.api.errors import RequestError
 from webhook_relay.api.schemas import (
     EndpointCreate,
     EndpointCreatedResponse,
@@ -17,9 +18,12 @@ from webhook_relay.api.schemas import (
     EndpointResponse,
     EndpointUpdate,
     ErrorResponse,
+    ReplayFailedRequest,
+    ReplayFailedResponse,
 )
 from webhook_relay.errors import NotFoundError
 from webhook_relay.ids import IdPrefix, format_id, parse_id
+from webhook_relay.services.deliveries import parse_failure_reason
 from webhook_relay.services.endpoints import EndpointInfo
 
 router = APIRouter(
@@ -88,6 +92,36 @@ async def update_endpoint(
     if body.status == "active":
         return _to_response(await services.endpoints.enable(customer_id, parsed))
     return _to_response(await services.endpoints.disable(customer_id, parsed))
+
+
+@router.post(
+    "/{endpoint_id}/replay-failed",
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={code: {"model": ErrorResponse} for code in (400, 404, 408, 409, 413, 422)},
+)
+async def replay_failed(
+    endpoint_id: str,
+    customer_id: CustomerId,
+    services: ServicesDep,
+    body: ReplayFailedRequest | None = None,
+) -> ReplayFailedResponse:
+    """Replay the failed deliveries of an endpoint, oldest first, or only those with one reason.
+
+    One call replays a limited number. Call again while `has_more` is `true`. That is always safe,
+    also after a `503` or a lost response, because only failed deliveries are replayed.
+
+    Shortly after a disable, `has_more` can be `true` with `replayed: 0`: deliveries are still being
+    stopped. Wait a second before the next call. An attempt that had started before the disable can
+    still fail after `has_more` was `false`. Its delivery then appears in the failed list, and a
+    later call replays it.
+    """
+    reason = None
+    if body is not None and body.failure_reason is not None:
+        reason = parse_failure_reason(body.failure_reason)
+        if reason is None:
+            raise RequestError(400, "invalid_failure_reason", "There is no such failure reason")
+    result = await services.replay.replay_failed(customer_id, _parse(endpoint_id), reason)
+    return ReplayFailedResponse(replayed=result.replayed, has_more=result.has_more)
 
 
 def _parse(endpoint_id: str) -> UUID:

@@ -16,6 +16,7 @@ from webhook_relay.services.deliveries import DeliveryService
 from webhook_relay.services.endpoints import EndpointService
 from webhook_relay.services.events import EventService
 from webhook_relay.services.readiness import ReadinessService
+from webhook_relay.services.replay import ReplayService
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,7 @@ class Services:
     endpoints: EndpointService
     events: EventService
     deliveries: DeliveryService
+    replay: ReplayService
 
 
 def get_services(request: Request) -> Services:
