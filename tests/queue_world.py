@@ -101,11 +101,8 @@ class QueueWorld:
         now = self.clock.now()
         ids = []
         async with self.sessions.begin() as session:
-            customer_id = (
-                await session.scalars(
-                    select(Endpoint.customer_id).where(Endpoint.id == endpoint_id)
-                )
-            ).one()
+            endpoint = await session.get_one(Endpoint, endpoint_id)
+            customer_id, generation = endpoint.customer_id, endpoint.generation
             for number in range(count):
                 event_id, delivery_id = uuid4(), uuid4()
                 session.add(
@@ -125,6 +122,7 @@ class QueueWorld:
                         customer_id=customer_id,
                         event_id=event_id,
                         endpoint_id=endpoint_id,
+                        endpoint_generation=generation,
                         status="pending",
                         next_attempt_at=now
                         + timedelta(seconds=due_in)

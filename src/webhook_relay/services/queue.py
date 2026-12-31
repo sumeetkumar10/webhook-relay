@@ -68,7 +68,7 @@ class DeliveryQueue:
             if endpoint is not None:
                 claimed = await queue.claim_due(
                     session,
-                    endpoint.id,
+                    endpoint,
                     limit=limit,
                     worker_id=self._worker_id,
                     now=now,

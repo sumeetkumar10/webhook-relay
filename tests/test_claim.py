@@ -140,6 +140,23 @@ async def test_what_is_not_claimed(world: QueueWorld, clock: ManualClock) -> Non
     assert (await claim_one(world.queue(cipher=other_cipher))).endpoint_id == other_key
 
 
+async def test_older_generation_is_never_claimed(world: QueueWorld) -> None:
+    """Whether the endpoint is disabled or already active again."""
+    customer_id = await world.customer()
+    endpoint_id = await world.endpoint(customer_id)
+    old = await world.deliveries(endpoint_id, 3)
+    before = [await world.rows(delivery_id) for delivery_id in old]
+    queue = world.queue()
+    for status in ("disabled", "active"):
+        async with world.sessions.begin() as session:
+            await session.execute(update(Endpoint).values(status=status, generation=1))
+        assert await queue.claim(10) is None
+    # What was created since is delivered, although older deliveries are still waiting.
+    (new,) = await world.deliveries(endpoint_id)
+    assert [item.claim.delivery_id for item in await queue.claim(10) or []] == [new]
+    assert [await world.rows(delivery_id) for delivery_id in old] == before
+
+
 SHORT = 1.0  # a claim that waits for a lock takes the whole database timeout of 5 seconds
 
 
@@ -214,9 +231,9 @@ async def test_claiming_does_not_block_new_events(own_database: DatabaseSettings
 @pytest.mark.parametrize(
     ("statement", "index"),
     [
-        (sql.LOCK_NEXT_CUSTOMER, "ix_deliveries_endpoint_id_next_attempt_at_pending"),
-        (sql.LOCK_NEXT_ENDPOINT, "ix_deliveries_endpoint_id_next_attempt_at_pending"),
-        (sql.CLAIM_DUE, "ix_deliveries_endpoint_id_next_attempt_at_pending"),
+        (sql.LOCK_NEXT_CUSTOMER, "ix_deliveries_endpoint_id_generation_next_attempt_at_pending"),
+        (sql.LOCK_NEXT_ENDPOINT, "ix_deliveries_endpoint_id_generation_next_attempt_at_pending"),
+        (sql.CLAIM_DUE, "ix_deliveries_endpoint_id_generation_next_attempt_at_pending"),
         (sql.RECLAIM_EXPIRED, "ix_deliveries_lease_expires_at_in_flight"),
     ],
 )
@@ -228,7 +245,7 @@ async def test_queries_can_always_use_the_partial_indexes(
     types = {
         **dict.fromkeys(("now", "lease_expires_at", "retry_at"), "timestamptz"),
         **dict.fromkeys(("customer_id", "endpoint_id", "worker_id"), "uuid"),
-        **dict.fromkeys(("limit", "max_attempts"), "bigint"),
+        **dict.fromkeys(("limit", "max_attempts", "generation"), "bigint"),
         "key_id": "text",
     }
     query = statement.text

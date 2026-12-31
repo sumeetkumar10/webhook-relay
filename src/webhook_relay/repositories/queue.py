@@ -3,6 +3,9 @@
 Written by hand, because the plans matter here. The status is always part of the text and never a
 parameter: with a parameter, Postgres may choose a plan that cannot use the partial indexes.
 
+A delivery can be claimed only while its endpoint is active and both have the same generation. See
+PLAN.md section 7.9.
+
 These are the only queries that are not limited to one customer. Locks are taken in the order
 customer, endpoint, delivery.
 """
@@ -26,6 +29,7 @@ class LockedEndpoint:
     url: str = field(repr=False)
     secret_ciphertext: bytes = field(repr=False)
     secret_key_id: str
+    generation: int
 
 
 @dataclass(frozen=True)
@@ -61,6 +65,7 @@ def _sql(statement: str) -> TextClause:
         "lease_expires_at": DateTime(timezone=True),
         "retry_at": DateTime(timezone=True),
         "fence": BigInteger(),
+        "generation": BigInteger(),
         "failure_reason": Text(),
         "error_type": Text(),
     }
@@ -69,14 +74,17 @@ def _sql(statement: str) -> TextClause:
 
 
 # LATERAL with LIMIT makes Postgres look once into the index for each active endpoint. With a plain
-# EXISTS it reads all pending deliveries, which gets slower as the backlog grows.
+# EXISTS it reads all pending deliveries, which gets slower as the backlog grows. The ORDER BY
+# changes no result, but without it Postgres may read the whole table instead of the index.
 LOCK_NEXT_CUSTOMER = _sql("""
     SELECT c.id FROM customers c
     WHERE EXISTS (
         SELECT 1 FROM endpoints e
         CROSS JOIN LATERAL (
             SELECT 1 FROM deliveries d
-            WHERE d.endpoint_id = e.id AND d.status = 'pending' AND d.next_attempt_at <= :now
+            WHERE d.endpoint_id = e.id AND d.endpoint_generation = e.generation
+                AND d.status = 'pending' AND d.next_attempt_at <= :now
+            ORDER BY d.endpoint_id, d.endpoint_generation, d.next_attempt_at
             LIMIT 1
         ) due
         WHERE e.customer_id = c.id AND e.status = 'active' AND e.secret_key_id = :key_id
@@ -87,11 +95,12 @@ LOCK_NEXT_CUSTOMER = _sql("""
 """)
 
 LOCK_NEXT_ENDPOINT = _sql("""
-    SELECT e.id, e.url, e.secret_ciphertext, e.secret_key_id FROM endpoints e
+    SELECT e.id, e.url, e.secret_ciphertext, e.secret_key_id, e.generation FROM endpoints e
     WHERE e.customer_id = :customer_id AND e.status = 'active' AND e.secret_key_id = :key_id
         AND EXISTS (
             SELECT 1 FROM deliveries d
-            WHERE d.endpoint_id = e.id AND d.status = 'pending' AND d.next_attempt_at <= :now
+            WHERE d.endpoint_id = e.id AND d.endpoint_generation = e.generation
+                AND d.status = 'pending' AND d.next_attempt_at <= :now
         )
     ORDER BY e.last_claimed_at ASC NULLS FIRST, e.id ASC
     LIMIT 1
@@ -101,7 +110,8 @@ LOCK_NEXT_ENDPOINT = _sql("""
 CLAIM_DUE = _sql("""
     WITH due AS MATERIALIZED (
         SELECT id FROM deliveries
-        WHERE endpoint_id = :endpoint_id AND status = 'pending' AND next_attempt_at <= :now
+        WHERE endpoint_id = :endpoint_id AND endpoint_generation = :generation
+            AND status = 'pending' AND next_attempt_at <= :now
         ORDER BY next_attempt_at
         LIMIT :limit
         FOR UPDATE SKIP LOCKED
@@ -189,7 +199,8 @@ COUNT_ENDPOINTS_WITH_OTHER_KEY = _sql("""
     WHERE e.status = 'active' AND e.secret_key_id <> :key_id
         AND EXISTS (
             SELECT 1 FROM deliveries d
-            WHERE d.endpoint_id = e.id AND d.status = 'pending' AND d.next_attempt_at <= :now
+            WHERE d.endpoint_id = e.id AND d.endpoint_generation = e.generation
+                AND d.status = 'pending' AND d.next_attempt_at <= :now
         )
 """)
 
@@ -210,7 +221,7 @@ async def lock_next_endpoint(
 
 async def claim_due(
     session: AsyncSession,
-    endpoint_id: UUID,
+    endpoint: LockedEndpoint,
     *,
     limit: int,
     worker_id: UUID,
@@ -221,7 +232,8 @@ async def claim_due(
     result = await session.execute(
         CLAIM_DUE,
         {
-            "endpoint_id": endpoint_id,
+            "endpoint_id": endpoint.id,
+            "generation": endpoint.generation,
             "limit": limit,
             "worker_id": worker_id,
             "now": now,
