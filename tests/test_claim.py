@@ -269,14 +269,18 @@ async def test_queries_can_always_use_the_partial_indexes(
     assert "Seq Scan on deliveries" not in plan
 
 
-async def test_searches_read_the_index_and_not_the_backlog(world: QueueWorld) -> None:
+@pytest.mark.parametrize("endpoints", [2, 30])
+async def test_searches_read_the_index_and_not_the_backlog(
+    world: QueueWorld, endpoints: int
+) -> None:
     """With real statistics and every plan allowed, unlike above.
 
-    One endpoint has a large backlog that a disable has stopped. Both searches look at each of 30
-    endpoints. Reading the whole table every time would soon exceed the database timeout.
+    One endpoint has a large backlog, and a disable stops it. The searches look at every endpoint.
+    Reading the whole backlog for that would get slower and slower, up to the database timeout. How
+    many endpoints there are matters, because Postgres prefers another plan for a few than for many.
     """
     customer_id = await world.customer()
-    backlog, *others = [await world.endpoint(customer_id) for _ in range(30)]
+    backlog, *others = [await world.endpoint(customer_id) for _ in range(endpoints)]
     await world.deliveries(others[0], 5)
     now, count = world.clock.now(), 20_000
     async with world.sessions.begin() as session:
@@ -305,7 +309,20 @@ async def test_searches_read_the_index_and_not_the_backlog(world: QueueWorld) ->
         await session.execute(text("ANALYZE"))
 
     key_id = world.cipher.key_id
-    assert await rows_read(world, sql.LOCK_NEXT_CUSTOMER, now=now, key_id=key_id) < 1000
+    # First with the backlog still current, which is how a busy endpoint looks. Then stopped.
+    for generation in (1, 0):
+        async with world.sessions.begin() as session:
+            await session.execute(
+                text("UPDATE deliveries SET endpoint_generation = :g WHERE endpoint_id = :id"),
+                {"g": generation, "id": backlog},
+            )
+            await session.execute(text("ANALYZE"))
+        claim: dict[str, object] = {"now": now, "key_id": key_id}
+        assert await rows_read(world, sql.LOCK_NEXT_CUSTOMER, **claim) < 1000
+        claim["customer_id"] = customer_id
+        assert await rows_read(world, sql.LOCK_NEXT_ENDPOINT, **claim) < 1000
+        other = {"now": now, "key_id": "other"}
+        assert await rows_read(world, sql.COUNT_ENDPOINTS_WITH_OTHER_KEY, **other) < 1000
     # The update may read a small table once, to find the rows of its batch.
     assert await rows_read(world, sql.STOP_STALE, now=now, limit=500) < 1.1 * count
     # Almost every sweep finds nothing, and then has looked at every endpoint.

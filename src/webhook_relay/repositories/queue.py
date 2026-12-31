@@ -111,12 +111,14 @@ LOCK_NEXT_CUSTOMER = _sql("""
 
 LOCK_NEXT_ENDPOINT = _sql("""
     SELECT e.id, e.url, e.secret_ciphertext, e.secret_key_id, e.generation FROM endpoints e
+    CROSS JOIN LATERAL (
+        SELECT 1 FROM deliveries d
+        WHERE d.endpoint_id = e.id AND d.endpoint_generation = e.generation
+            AND d.status = 'pending' AND d.next_attempt_at <= :now
+        ORDER BY d.endpoint_id, d.endpoint_generation, d.next_attempt_at
+        LIMIT 1
+    ) due
     WHERE e.customer_id = :customer_id AND e.status = 'active' AND e.secret_key_id = :key_id
-        AND EXISTS (
-            SELECT 1 FROM deliveries d
-            WHERE d.endpoint_id = e.id AND d.endpoint_generation = e.generation
-                AND d.status = 'pending' AND d.next_attempt_at <= :now
-        )
     ORDER BY e.last_claimed_at ASC NULLS FIRST, e.id ASC
     LIMIT 1
     FOR NO KEY UPDATE OF e SKIP LOCKED
@@ -245,12 +247,14 @@ STOP_STALE = _sql("""
 
 COUNT_ENDPOINTS_WITH_OTHER_KEY = _sql("""
     SELECT count(*) FROM endpoints e
+    CROSS JOIN LATERAL (
+        SELECT 1 FROM deliveries d
+        WHERE d.endpoint_id = e.id AND d.endpoint_generation = e.generation
+            AND d.status = 'pending' AND d.next_attempt_at <= :now
+        ORDER BY d.endpoint_id, d.endpoint_generation, d.next_attempt_at
+        LIMIT 1
+    ) due
     WHERE e.status = 'active' AND e.secret_key_id <> :key_id
-        AND EXISTS (
-            SELECT 1 FROM deliveries d
-            WHERE d.endpoint_id = e.id AND d.endpoint_generation = e.generation
-                AND d.status = 'pending' AND d.next_attempt_at <= :now
-        )
 """)
 
 
