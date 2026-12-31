@@ -2,13 +2,14 @@
 
 **Temporary file.** `docs/step-4-plan.md` is here only for review and is removed from this branch before
 the PR is ready. CLAUDE.md and docs/PLAN.md also apply in full. Section 12 lists where this plan
-disagrees with PLAN.md or adds to it. No code is written until you approve it.
+disagrees with PLAN.md or adds to it. Approved on 2026-12-31, with two additions: the late failure in
+section 2, and a fourth proof experiment in section 9.
 
 "Measured" and "checked" mean: tried on 2026-12-30 in a throwaway Postgres 18.7 container with its
 default settings (`fsync` and `synchronous_commit` on), on this Codespace (2 vCPUs of an AMD EPYC 7763,
 7.8 GiB). These numbers compare designs on this machine. They are not benchmark results.
 
-## 0. Decisions I need from you
+## 0. Decisions (all approved)
 
 1. **Disabling uses a generation number** instead of one large transaction (section 2).
 2. **A disable stops everything that was waiting, even if the endpoint is enabled again a moment later.**
@@ -91,6 +92,10 @@ tidy up.
   (lease minus request and result timeouts); after that it releases the delivery instead.
 - A started attempt that succeeds ends as `succeeded`. If it fails, crashes or is released, the delivery
   returns to `pending` with its old generation, and the sweeper stops it.
+- **That late failure can come after the endpoint was enabled again**, and also after a bulk replay already
+  answered `has_more: false`, because an attempt in flight is neither failed nor waiting. The delivery then
+  still ends in the failed list with `endpoint_disabled`, and a later replay delivers it. PLAN.md and the API
+  description say so.
 - **An event accepted during the disable** gets a delivery with the old generation, so it is stopped too,
   even if its transaction commits after the endpoint was enabled again (checked). It is not lost: it is
   in the failed list and can be replayed.
@@ -638,7 +643,9 @@ New tests use the manual clock, except those with real processes and the stress 
 - With more than one batch waiting, nothing is claimed after the disable, before any batch has run
 - The disable waits for an open claim; that attempt finishes and can succeed; if it fails, it is stopped
 - An event accepted during the disable is stopped, also if it commits after enabling
-- Enabled before the batches are done: new events arrive, old ones are stopped, none is sent
+- **Enabled before the batches are done**: new events arrive, old ones are stopped, none is sent
+- An attempt in flight during the disable fails after enabling and after a bulk replay that answered
+  `has_more: false`: the delivery ends in the failed list, and a later replay delivers it
 - Disabling twice, enabling twice; a disable is not blocked by an open event
 - Two sweepers stop each delivery once; a locked delivery is skipped
 - Enabling at the limit gets `409`; enabling an active endpoint at the limit gets `200`
@@ -692,13 +699,14 @@ conditions), settings (each startup check, exactly equal limits, Compose default
 
 ### Proof that the tests work
 
-Three throwaway copies outside the workspace. I report the output of each.
+Four throwaway copies outside the workspace. I report the output of each.
 
 | Change in the copy | Must fail |
 |---|---|
 | Remove `status = 'failed'` from `REPLAY_ONE` | Two concurrent replays; replay of a delivery that is not failed |
 | Remove the customer lock from enabling | Several enables at once; the forced race |
 | Remove `fence = :fence` from `RETRY_DELIVERY` | Late failure after a reclaim **and a new claim** |
+| Remove the generation condition from claiming | Enabled before the batches are done |
 
 A late failure after a reclaim alone would still pass in the third copy, because the status check catches
 it. Only the case with a new claim proves the fence.
@@ -723,7 +731,7 @@ it. Only the case with a new claim proves the fence.
 
 ## 12. Disagreements with PLAN.md, and changes to it
 
-All go into the documentation commit once you confirm them.
+All confirmed. They go into the documentation commit.
 
 1. **Section 7.9, one transaction for a disable.** Replaced by section 2.
 2. **Section 6, "`pending` → `failed`: endpoint disabled".** The trigger becomes "the endpoint was disabled
