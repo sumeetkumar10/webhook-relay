@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, Response, status
+from fastapi import APIRouter, Request, Response, status
 
 from webhook_relay.api.dependencies import (
     AuthenticatedRoute,
@@ -11,6 +11,14 @@ from webhook_relay.api.dependencies import (
     documented_bearer,
 )
 from webhook_relay.api.errors import RequestError
+from webhook_relay.api.paging import (
+    CursorScope,
+    ListName,
+    documented_parameters,
+    read_cursor,
+    read_limit,
+    read_parameters,
+)
 from webhook_relay.api.schemas import (
     EndpointCreate,
     EndpointCreatedResponse,
@@ -54,10 +62,27 @@ async def register_endpoint(
     )
 
 
-@router.get("")
-async def list_endpoints(customer_id: CustomerId, services: ServicesDep) -> EndpointListResponse:
-    found = await services.endpoints.list_for_customer(customer_id)
-    return EndpointListResponse(endpoints=[_to_response(endpoint) for endpoint in found])
+@router.get(
+    "",
+    responses={400: {"model": ErrorResponse}},
+    openapi_extra=documented_parameters("limit", "cursor"),
+)
+async def list_endpoints(
+    request: Request, customer_id: CustomerId, services: ServicesDep
+) -> EndpointListResponse:
+    """List endpoints, the oldest first, disabled ones included.
+
+    Unless `next_cursor` is null, there are more. Pass it as `cursor` to get the next page.
+    """
+    parameters = read_parameters(request, "limit", "cursor")
+    scope = CursorScope(ListName.ENDPOINTS, customer_id)
+    page = await services.endpoints.list_for_customer(
+        customer_id, after=read_cursor(parameters, scope), limit=read_limit(parameters)
+    )
+    return EndpointListResponse(
+        endpoints=[_to_response(endpoint) for endpoint in page.items],
+        next_cursor=scope.encode(page.next_after) if page.next_after else None,
+    )
 
 
 @router.get("/{endpoint_id}", responses={404: {"model": ErrorResponse}})

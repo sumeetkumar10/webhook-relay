@@ -13,6 +13,7 @@ from webhook_relay.database import Database
 from webhook_relay.errors import EndpointLimitError, NotFoundError
 from webhook_relay.models import Endpoint
 from webhook_relay.repositories import customers, endpoints
+from webhook_relay.repositories.position import Page, Position
 from webhook_relay.url_policy import UrlPolicy
 
 type EndpointStatus = Literal["active", "disabled"]
@@ -125,11 +126,18 @@ class EndpointService:
         if await endpoints.count_active(session, customer_id) >= self._max_active:
             raise EndpointLimitError(f"The limit of {self._max_active} active endpoints is reached")
 
-    async def list_for_customer(self, customer_id: UUID) -> list[EndpointInfo]:
+    async def list_for_customer(
+        self, customer_id: UUID, *, after: Position | None, limit: int
+    ) -> Page[EndpointInfo]:
         found = await self._database.transaction(
-            lambda session: endpoints.list_for_customer(session, customer_id)
+            lambda session: endpoints.list_for_customer(
+                session, customer_id, after=after, limit=limit + 1
+            )
         )
-        return [_to_info(endpoint) for endpoint in found]
+        items = [_to_info(endpoint) for endpoint in found[:limit]]
+        if len(found) <= limit:
+            return Page(items, None)
+        return Page(items, Position(items[-1].created_at, items[-1].id))
 
     async def get(self, customer_id: UUID, endpoint_id: UUID) -> EndpointInfo:
         return await self._database.transaction(

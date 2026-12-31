@@ -78,6 +78,29 @@ async def find(session: AsyncSession, customer_id: UUID, delivery_id: UUID) -> D
     return (await session.scalars(query)).one_or_none()
 
 
+async def list_failed(
+    session: AsyncSession,
+    customer_id: UUID,
+    *,
+    endpoint_id: UUID | None,
+    after: Position | None,
+    limit: int,
+) -> Sequence[Delivery]:
+    """The newest failure first. "After" means further down the list, so older."""
+    conditions = [Delivery.customer_id == customer_id, Delivery.status == FAILED]
+    if endpoint_id is not None:
+        conditions.append(Delivery.endpoint_id == endpoint_id)
+    if after is not None:
+        conditions.append(tuple_(Delivery.completed_at, Delivery.id) < after.as_tuple())
+    query = (
+        select(Delivery)
+        .where(*conditions)
+        .order_by(Delivery.completed_at.desc(), Delivery.id.desc())
+        .limit(limit)
+    )
+    return (await session.scalars(query)).all()
+
+
 async def find_endpoint_id(
     session: AsyncSession, customer_id: UUID, delivery_id: UUID
 ) -> UUID | None:

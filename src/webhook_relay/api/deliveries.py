@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, status
+from fastapi import APIRouter, Request, status
 
 from webhook_relay.api.dependencies import (
     AuthenticatedRoute,
@@ -10,9 +10,19 @@ from webhook_relay.api.dependencies import (
     ServicesDep,
     documented_bearer,
 )
+from webhook_relay.api.paging import (
+    CursorScope,
+    ListName,
+    documented_parameters,
+    invalid_parameter,
+    read_cursor,
+    read_limit,
+    read_parameters,
+)
 from webhook_relay.api.schemas import (
     AttemptResponse,
     DeliveryDetailsResponse,
+    DeliveryListResponse,
     DeliverySummaryResponse,
     ErrorResponse,
 )
@@ -27,6 +37,41 @@ router = APIRouter(
     dependencies=[documented_bearer],
     responses={code: {"model": ErrorResponse} for code in (401, 503)},
 )
+
+
+@router.get(
+    "",
+    responses={code: {"model": ErrorResponse} for code in (400, 404)},
+    openapi_extra=documented_parameters("status", "endpoint_id", "limit", "cursor"),
+)
+async def list_deliveries(
+    request: Request, customer_id: CustomerId, services: ServicesDep
+) -> DeliveryListResponse:
+    """List failed deliveries, the newest failure first.
+
+    Unless `next_cursor` is null, there are more. Pass it as `cursor`, with the same filter, to get
+    the next page. What stays failed appears exactly once, also when other deliveries are replayed
+    or fail in between. New failures appear in the next listing.
+    """
+    parameters = read_parameters(request, "status", "endpoint_id", "limit", "cursor")
+    if parameters.get("status") != "failed":
+        raise invalid_parameter("'status' is required and must be 'failed'")
+    endpoint_id = None
+    if "endpoint_id" in parameters:
+        endpoint_id = parse_id(IdPrefix.ENDPOINT, parameters["endpoint_id"])
+        if endpoint_id is None:
+            raise invalid_parameter("'endpoint_id' is not the id of an endpoint")
+    scope = CursorScope(ListName.FAILED_DELIVERIES, customer_id, endpoint_id)
+    page = await services.deliveries.list_failed(
+        customer_id,
+        endpoint_id=endpoint_id,
+        after=read_cursor(parameters, scope),
+        limit=read_limit(parameters),
+    )
+    return DeliveryListResponse(
+        deliveries=[_to_summary(delivery) for delivery in page.items],
+        next_cursor=scope.encode(page.next_after) if page.next_after else None,
+    )
 
 
 @router.get("/{delivery_id}", responses={404: {"model": ErrorResponse}})

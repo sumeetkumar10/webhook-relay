@@ -10,7 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from webhook_relay.database import Database
 from webhook_relay.errors import NotFoundError
 from webhook_relay.models import Attempt, Delivery
-from webhook_relay.repositories import attempts, deliveries
+from webhook_relay.repositories import attempts, deliveries, endpoints
+from webhook_relay.repositories.position import Page, Position
 
 type DeliveryStatus = Literal["pending", "in_flight", "succeeded", "failed"]
 type FailureReason = Literal["attempts_exhausted", "secret_error", "gone", "endpoint_disabled"]
@@ -58,6 +59,33 @@ class DeliveryService:
                 raise NotFoundError("Delivery not found")
             found = await attempts.list_for_delivery(session, delivery_id)
             return DeliveryDetails(to_info(delivery), [_to_attempt_info(row) for row in found])
+
+        return await self._database.transaction(read)
+
+    async def list_failed(
+        self,
+        customer_id: UUID,
+        *,
+        endpoint_id: UUID | None,
+        after: Position | None,
+        limit: int,
+    ) -> Page[DeliveryInfo]:
+        """The newest failure first. Raises NotFoundError if the customer has no such endpoint."""
+
+        async def read(session: AsyncSession) -> Page[DeliveryInfo]:
+            if (
+                endpoint_id is not None
+                and await endpoints.find(session, customer_id, endpoint_id) is None
+            ):
+                raise NotFoundError("Endpoint not found")
+            found = await deliveries.list_failed(
+                session, customer_id, endpoint_id=endpoint_id, after=after, limit=limit + 1
+            )
+            items = [to_info(delivery) for delivery in found[:limit]]
+            last = found[limit - 1] if len(found) > limit else None
+            if last is None or last.completed_at is None:  # it is never null for failed ones
+                return Page(items, None)
+            return Page(items, Position(last.completed_at, last.id))
 
         return await self._database.transaction(read)
 

@@ -381,6 +381,7 @@ async def test_attempt_that_fails_after_enabling_and_after_a_bulk_replay(service
     assert (await queue.sweep()).stopped == [late]
     row = await world.delivery(late)
     assert (row.status, row.failure_reason) == ("failed", "endpoint_disabled")
+    assert await service.list_failed() == [late]
 
     assert result(await service.replay_failed(endpoint_id)) == (202, 1, False)
     claimed = {item.claim.delivery_id: item.claim for item in await queue.claim(10) or []}

@@ -61,6 +61,21 @@ async def test_reads_need_a_key(client: httpx.AsyncClient, path: str) -> None:
     assert (await client.get(path)).status_code == 401
 
 
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/v1/deliveries?status=failed"),
+        ("GET", "/v1/deliveries?cursor=broken"),
+        ("PATCH", "/v1/endpoints/ep_unknown"),
+        ("POST", "/v1/endpoints/ep_unknown/replay-failed"),
+        ("POST", "/v1/deliveries/dlv_unknown/replay"),
+    ],
+)
+async def test_replay_routes_need_a_key(client: httpx.AsyncClient, method: str, path: str) -> None:
+    response = await client.request(method, path, content=b"{not json")
+    assert (response.status_code, response.json()) == (401, UNAUTHORIZED)
+
+
 async def test_key_is_checked_before_the_body(client: httpx.AsyncClient) -> None:
     for body in (b"{not json", b"[]", b'{"url": "http://bad"}', b""):
         response = await client.post(

@@ -5,10 +5,11 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from webhook_relay.models import Endpoint
+from webhook_relay.repositories.position import Position
 
 
 @dataclass(frozen=True)
@@ -30,11 +31,19 @@ async def count_active(session: AsyncSession, customer_id: UUID) -> int:
     return (await session.scalars(query)).one()
 
 
-async def list_for_customer(session: AsyncSession, customer_id: UUID) -> Sequence[Endpoint]:
+async def list_for_customer(
+    session: AsyncSession, customer_id: UUID, *, after: Position | None, limit: int
+) -> Sequence[Endpoint]:
+    """The oldest first, so that new ones come at the end."""
+    place = tuple_(Endpoint.created_at, Endpoint.id)
     query = (
         select(Endpoint)
-        .where(Endpoint.customer_id == customer_id)
+        .where(
+            Endpoint.customer_id == customer_id,
+            *([] if after is None else [place > after.as_tuple()]),
+        )
         .order_by(Endpoint.created_at, Endpoint.id)
+        .limit(limit)
     )
     return (await session.scalars(query)).all()
 

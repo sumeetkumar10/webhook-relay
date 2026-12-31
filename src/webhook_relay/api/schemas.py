@@ -36,6 +36,8 @@ class EndpointCreatedResponse(EndpointResponse):
 
 class EndpointListResponse(BaseModel):
     endpoints: list[EndpointResponse]
+    # Null on the last page.
+    next_cursor: str | None
 
 
 class EventAcceptedResponse(BaseModel):
@@ -74,6 +76,12 @@ class DeliverySummaryResponse(DeliveryResponse):
 
 class DeliveryDetailsResponse(DeliverySummaryResponse):
     attempts: list[AttemptResponse]
+
+
+class DeliveryListResponse(BaseModel):
+    deliveries: list[DeliverySummaryResponse]
+    # Null on the last page.
+    next_cursor: str | None
 
 
 class ReplayFailedRequest(BaseModel):

@@ -73,6 +73,22 @@ class Service:
             headers=(customer or self.customer).auth,
         )
 
+    async def list_failed(self, limit: int = 100, **parameters: str) -> list[UUID]:
+        """Follow the cursors to the end."""
+        found: list[UUID] = []
+        while True:
+            response = await self.client.get(
+                "/v1/deliveries",
+                params={"status": "failed", "limit": limit, **parameters},
+                headers=self.customer.auth,
+            )
+            body = response.json()
+            found += ids_of(body["deliveries"], IdPrefix.DELIVERY)
+            if body["next_cursor"] is None:
+                return found
+            assert len(body["deliveries"]) == limit
+            parameters["cursor"] = body["next_cursor"]
+
     async def failed(
         self, endpoint_id: UUID, count: int = 1, reason: str = "attempts_exhausted"
     ) -> list[UUID]:
@@ -97,6 +113,11 @@ class Service:
         )
         async with self.world.sessions() as session:
             return (await session.scalars(query)).one()
+
+
+def ids_of(items: list[dict[str, str]], prefix: IdPrefix) -> list[UUID]:
+    found = [parse_id(prefix, item["id"]) for item in items]
+    return [item for item in found if item is not None]
 
 
 @asynccontextmanager
