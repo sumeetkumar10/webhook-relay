@@ -164,6 +164,33 @@ async def test_event_payload_and_key_do_not_leak(
             assert marker not in text_seen
 
 
+async def test_query_parameters_and_reasons_do_not_leak(
+    database: DatabaseSettings, customer: TestCustomer, logs: io.StringIO
+) -> None:
+    """What a client puts into the new routes is neither logged nor repeated."""
+    endpoint = f"ep_{'0' * 32}"
+    async with running_client(create_app(api_settings(database))) as client:
+        responses = [
+            await client.get(f"/v1/endpoints?cursor={'marker' * 4}", headers=customer.auth),
+            await client.get("/v1/deliveries?status=marker", headers=customer.auth),
+            await client.get("/v1/deliveries?status=failed&marker=1", headers=customer.auth),
+            await client.post("/v1/deliveries/dlv_marker/replay", headers=customer.auth),
+            await client.patch(
+                f"/v1/endpoints/{endpoint}", json={"status": "marker"}, headers=customer.auth
+            ),
+            await client.post(
+                f"/v1/endpoints/{endpoint}/replay-failed",
+                json={"failure_reason": "marker"},
+                headers=customer.auth,
+            ),
+        ]
+    assert [response.status_code for response in responses] == [400, 400, 400, 404, 422, 400]
+    logged = logs.getvalue()
+    assert "POST /v1/endpoints/{endpoint_id}/replay-failed 400" in logged
+    for text_seen in (logged, *(response.text for response in responses)):
+        assert "marker" not in text_seen
+
+
 def format_error(error: Exception) -> str:
     return SafeFormatter().formatException((type(error), error, None))
 
