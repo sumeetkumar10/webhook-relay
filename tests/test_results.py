@@ -11,6 +11,7 @@ from queue_world import (
     claim_one,
     queue_world,
     retry_policy,
+    sweep,
 )
 from sqlalchemy import text, update
 
@@ -170,7 +171,7 @@ async def test_late_failure_after_a_new_claim_changes_nothing(
     slow, fast = world.queue(), world.queue()
     old = (await claim_one(slow)).claim
     clock.advance(LEASE_SECONDS)
-    assert len(await fast.sweep()) == 1
+    assert len(await sweep(fast)) == 1
     clock.advance(RETRY_DELAY_SECONDS)
     new = (await claim_one(fast)).claim
     before = await world.rows(delivery_id)
@@ -201,7 +202,7 @@ async def test_late_result_after_a_new_claim_changes_nothing(
     slow, fast = world.queue(), world.queue()
     old = (await claim_one(slow)).claim
     clock.advance(LEASE_SECONDS)
-    assert len(await fast.sweep()) == 1
+    assert len(await sweep(fast)) == 1
     clock.advance(RETRY_DELAY_SECONDS)
     new = (await claim_one(fast)).claim
     assert (new.fence, new.attempt_number) == (old.fence + 2, 2)
@@ -223,7 +224,7 @@ async def test_late_result_after_a_reclaim_changes_nothing(
     queue = world.queue()
     claim = (await claim_one(queue)).claim
     clock.advance(LEASE_SECONDS)
-    await world.queue().sweep()
+    await sweep(world.queue())
     before = await world.rows(delivery_id)
     assert not await record_success(queue, claim)
     assert await world.rows(delivery_id) == before
@@ -237,7 +238,7 @@ async def test_result_after_expiry_but_before_the_reclaim_counts(
     claim = (await claim_one(queue)).claim
     clock.advance(LEASE_SECONDS * 2)
     assert await record_success(queue, claim)
-    assert await queue.sweep() == []
+    assert await sweep(queue) == []
     assert (await world.delivery(delivery_id)).status == "succeeded"
 
 
@@ -265,9 +266,9 @@ async def test_crashed_attempt_uses_the_same_backoff(world: QueueWorld, clock: M
     for number, wait in enumerate((11, 42), 1):
         await claim_one(queue)
         clock.advance(LEASE_SECONDS - 0.001)
-        assert await queue.sweep() == []
+        assert await sweep(queue) == []
         clock.advance(0.001)
-        assert [(item.delivery_id, item.status) for item in await queue.sweep()] == [
+        assert [(item.delivery_id, item.status) for item in await sweep(queue)] == [
             (delivery_id, "pending")
         ]
         row = await world.delivery(delivery_id)
@@ -297,7 +298,7 @@ async def test_one_sweep_gives_each_delivery_its_own_time(
             )
     assert len(await queue.claim(3) or []) == 3
     clock.advance(LEASE_SECONDS)
-    assert len(await queue.sweep()) == 3
+    assert len(await sweep(queue)) == 3
     due = [(await world.delivery(item)).next_attempt_at for item in (first, second, third)]
     assert due[2] is None
     waits = {(time - clock.now()).total_seconds() for time in due[:2] if time is not None}
@@ -315,7 +316,7 @@ async def test_a_delivery_that_always_crashes_its_worker_fails(
     for _ in range(3):
         await claim_one(queue)
         clock.advance(LEASE_SECONDS)
-        statuses += [item.status for item in await queue.sweep()]
+        statuses += [item.status for item in await sweep(queue)]
         clock.advance(RETRY_DELAY_SECONDS)
     assert statuses == ["pending", "pending", "failed"]
     row = await world.delivery(delivery_id)
@@ -332,7 +333,7 @@ async def test_two_sweepers_share_the_work(world: QueueWorld, clock: ManualClock
     queue = world.queue()
     assert len(await queue.claim(count) or []) == count
     clock.advance(LEASE_SECONDS)
-    found = await asyncio.gather(queue.sweep(), world.queue().sweep())
+    found = await asyncio.gather(sweep(queue), sweep(world.queue()))
     swept = [item.delivery_id for batch in found for item in batch]
     assert sorted(swept) == sorted(expected)
 
@@ -347,5 +348,5 @@ async def test_sweep_skips_locked_deliveries(world: QueueWorld, clock: ManualClo
             text("SELECT 1 FROM deliveries WHERE id = :id FOR UPDATE"), {"id": first}
         )
         async with asyncio.timeout(1):
-            assert [item.delivery_id for item in await queue.sweep()] == [second]
-    assert [item.delivery_id for item in await queue.sweep()] == [first]
+            assert [item.delivery_id for item in await sweep(queue)] == [second]
+    assert [item.delivery_id for item in await sweep(queue)] == [first]

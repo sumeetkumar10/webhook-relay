@@ -13,6 +13,7 @@ from webhook_relay.clock import Clock
 from webhook_relay.crypto import SecretCipher, generate_signing_secret
 from webhook_relay.database import Database, create_engine
 from webhook_relay.models import Attempt, Customer, Delivery, Endpoint, Event
+from webhook_relay.repositories.queue import Reclaimed
 from webhook_relay.retry import Randomness, RetryPolicy
 from webhook_relay.services.queue import ClaimedDelivery, DeliveryQueue
 from webhook_relay.settings import DatabaseSettings
@@ -195,3 +196,13 @@ async def claim_one(queue: DeliveryQueue) -> ClaimedDelivery:
     assert claimed is not None
     (delivery,) = claimed
     return delivery
+
+
+async def sweep(queue: DeliveryQueue) -> list[Reclaimed]:
+    """Sweep until nothing is left, and return the expired claims that were ended."""
+    found: list[Reclaimed] = []
+    while True:
+        swept = await queue.sweep()
+        found += swept.reclaimed
+        if not swept.more:
+            return found

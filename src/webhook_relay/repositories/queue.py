@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.types import TypeEngine
 
 SWEEP_BATCH = 100
+STOP_BATCH = 500
 
 
 @dataclass(frozen=True)
@@ -217,6 +218,31 @@ RECLAIM = _sql("""
     RETURNING r.id, r.status
 """)
 
+# Deliveries of an older generation: their endpoint was disabled after they were created or last
+# replayed. No lock on the endpoint is needed, because its generation only goes up. The ORDER BY is
+# there for the same reason as above.
+STOP_STALE = _sql("""
+    WITH stale AS MATERIALIZED (
+        SELECT waiting.id FROM endpoints e
+        CROSS JOIN LATERAL (
+            SELECT d.id FROM deliveries d
+            WHERE d.endpoint_id = e.id AND d.endpoint_generation < e.generation
+                AND d.status = 'pending'
+            ORDER BY d.endpoint_id, d.endpoint_generation, d.next_attempt_at
+            LIMIT :limit
+            FOR UPDATE SKIP LOCKED
+        ) waiting
+        WHERE e.generation > 0
+        LIMIT :limit
+    )
+    UPDATE deliveries d
+    SET status = 'failed', failure_reason = 'endpoint_disabled', fence = d.fence + 1,
+        next_attempt_at = NULL, completed_at = :now, updated_at = :now
+    FROM stale
+    WHERE d.id = stale.id
+    RETURNING d.id
+""")
+
 COUNT_ENDPOINTS_WITH_OTHER_KEY = _sql("""
     SELECT count(*) FROM endpoints e
     WHERE e.status = 'active' AND e.secret_key_id <> :key_id
@@ -363,6 +389,11 @@ async def reclaim(
         "now": now,
     }
     return [Reclaimed(*row) for row in await session.execute(RECLAIM, parameters)]
+
+
+async def stop_stale(session: AsyncSession, now: datetime) -> Sequence[UUID]:
+    """Fail one batch of waiting deliveries whose endpoint was disabled since."""
+    return (await session.scalars(STOP_STALE, {"limit": STOP_BATCH, "now": now})).all()
 
 
 async def count_endpoints_with_other_key(session: AsyncSession, key_id: str, now: datetime) -> int:

@@ -223,9 +223,9 @@ class DeliveryWorker:
         backoff = Backoff(0.5, 5.0)
         while not self._stopping.is_set():
             try:
-                await self._sweep()
+                more = await self._sweep()
                 backoff.reset()
-                wait_seconds = self._options.sweep_interval_seconds
+                wait_seconds = 0 if more else self._options.sweep_interval_seconds
             except DatabaseUnavailableError:
                 wait_seconds = backoff.next()  # already logged
             except Exception:
@@ -233,13 +233,17 @@ class DeliveryWorker:
                 wait_seconds = backoff.next()
             await self._wait(wait_seconds)
 
-    async def _sweep(self) -> None:
-        for item in await self._queue.sweep():
+    async def _sweep(self) -> bool:
+        """Sweep one round. Returns whether there may be more to do."""
+        swept = await self._queue.sweep()
+        for item in swept.reclaimed:
             name = format_id(IdPrefix.DELIVERY, item.delivery_id)
             logger.warning("Delivery %s: the lease expired, now %s", name, item.status)
+        if swept.stopped:
+            logger.info("Stopped %d deliveries of disabled endpoints", len(swept.stopped))
         time = asyncio.get_running_loop().time()
         if time < self._next_key_check:
-            return
+            return swept.more
         count = await self._queue.count_endpoints_with_other_key()
         self._next_key_check = time + OTHER_KEY_CHECK_SECONDS
         if count:
@@ -248,6 +252,7 @@ class DeliveryWorker:
                 " encryption key than the one of this worker",
                 count,
             )
+        return swept.more
 
     async def _wait(self, seconds: float) -> None:
         """Wait, but not after stop() was called."""

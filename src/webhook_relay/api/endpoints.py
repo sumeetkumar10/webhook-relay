@@ -1,5 +1,7 @@
 """Routes for a customer's endpoints."""
 
+from uuid import UUID
+
 from fastapi import APIRouter, Response, status
 
 from webhook_relay.api.dependencies import (
@@ -13,6 +15,7 @@ from webhook_relay.api.schemas import (
     EndpointCreatedResponse,
     EndpointListResponse,
     EndpointResponse,
+    EndpointUpdate,
     ErrorResponse,
 )
 from webhook_relay.errors import NotFoundError
@@ -57,10 +60,41 @@ async def list_endpoints(customer_id: CustomerId, services: ServicesDep) -> Endp
 async def get_endpoint(
     endpoint_id: str, customer_id: CustomerId, services: ServicesDep
 ) -> EndpointResponse:
+    return _to_response(await services.endpoints.get(customer_id, _parse(endpoint_id)))
+
+
+@router.patch(
+    "/{endpoint_id}",
+    responses={code: {"model": ErrorResponse} for code in (400, 404, 408, 409, 413, 422)},
+)
+async def update_endpoint(
+    endpoint_id: str, body: EndpointUpdate, customer_id: CustomerId, services: ServicesDep
+) -> EndpointResponse:
+    """Disable or enable an endpoint.
+
+    After a disable has returned, no new attempt starts. An attempt that has already started may
+    finish, and can still succeed. All other unfinished deliveries end as `failed` with reason
+    `endpoint_disabled`. With a large backlog this takes some seconds, and until then they are shown
+    as `pending`.
+
+    Enabling never resumes those deliveries, not even if it follows at once. Replay them instead. An
+    attempt that had started before the disable may also fail after the endpoint was enabled again.
+    Its delivery then ends as `endpoint_disabled` too, possibly after a call to `replay-failed` has
+    answered `has_more: false`. It is in the failed list, and a later replay delivers it.
+
+    Enabling returns `409` if the customer is at the limit of active endpoints.
+    """
+    parsed = _parse(endpoint_id)
+    if body.status == "active":
+        return _to_response(await services.endpoints.enable(customer_id, parsed))
+    return _to_response(await services.endpoints.disable(customer_id, parsed))
+
+
+def _parse(endpoint_id: str) -> UUID:
     parsed = parse_id(IdPrefix.ENDPOINT, endpoint_id)
     if parsed is None:
         raise NotFoundError("Endpoint not found")
-    return _to_response(await services.endpoints.get(customer_id, parsed))
+    return parsed
 
 
 def _to_response(endpoint: EndpointInfo) -> EndpointResponse:

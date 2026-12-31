@@ -1,4 +1,4 @@
-"""Registers and reads endpoints."""
+"""Registers, reads, disables and enables endpoints."""
 
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -73,14 +73,57 @@ class EndpointService:
             # statement after it, or it could miss an endpoint that was committed while waiting.
             if not await customers.lock(session, customer_id):
                 raise NotFoundError("Customer not found")
-            if await endpoints.count_active(session, customer_id) >= self._max_active:
-                raise EndpointLimitError(
-                    f"The limit of {self._max_active} active endpoints is reached"
-                )
+            await self._check_limit(session, customer_id)
             endpoints.add(session, endpoint)
 
         await self._database.transaction(store)
         return NewEndpoint(_to_info(endpoint), format_signing_secret(secret))
+
+    async def disable(self, customer_id: UUID, endpoint_id: UUID) -> EndpointInfo:
+        """Start no new attempts once this has returned. Attempts already started may finish.
+
+        This changes one row, so it is fast with any number of waiting deliveries. The sweeper marks
+        them as failed afterwards. See PLAN.md section 7.9.
+        """
+        now = self._clock.now()
+
+        async def change(session: AsyncSession) -> EndpointInfo:
+            # The lock waits for a claim that is still open, so its attempt counts as started.
+            state = await endpoints.lock(session, customer_id, endpoint_id)
+            if state is not None and state.status == "active":
+                await endpoints.disable(session, customer_id, endpoint_id, now)
+            return await self._read(session, customer_id, endpoint_id)
+
+        return await self._database.transaction(change)
+
+    async def enable(self, customer_id: UUID, endpoint_id: UUID) -> EndpointInfo:
+        """Deliver new events again. Deliveries that a disable has stopped stay stopped."""
+        now = self._clock.now()
+
+        async def change(session: AsyncSession) -> EndpointInfo:
+            # As in register: enabling and registering take turns, and the count comes after the
+            # locks. The customer is locked first, as everywhere.
+            if not await customers.lock(session, customer_id):
+                raise NotFoundError("Customer not found")
+            state = await endpoints.lock(session, customer_id, endpoint_id)
+            if state is not None and state.status != "active":
+                await self._check_limit(session, customer_id)
+                await endpoints.enable(session, customer_id, endpoint_id, now)
+            return await self._read(session, customer_id, endpoint_id)
+
+        return await self._database.transaction(change)
+
+    @staticmethod
+    async def _read(session: AsyncSession, customer_id: UUID, endpoint_id: UUID) -> EndpointInfo:
+        endpoint = await endpoints.find(session, customer_id, endpoint_id)
+        if endpoint is None:
+            raise NotFoundError("Endpoint not found")
+        return _to_info(endpoint)
+
+    async def _check_limit(self, session: AsyncSession, customer_id: UUID) -> None:
+        """The caller must have locked the customer in an earlier statement."""
+        if await endpoints.count_active(session, customer_id) >= self._max_active:
+            raise EndpointLimitError(f"The limit of {self._max_active} active endpoints is reached")
 
     async def list_for_customer(self, customer_id: UUID) -> list[EndpointInfo]:
         found = await self._database.transaction(
@@ -89,12 +132,9 @@ class EndpointService:
         return [_to_info(endpoint) for endpoint in found]
 
     async def get(self, customer_id: UUID, endpoint_id: UUID) -> EndpointInfo:
-        endpoint = await self._database.transaction(
-            lambda session: endpoints.find(session, customer_id, endpoint_id)
+        return await self._database.transaction(
+            lambda session: self._read(session, customer_id, endpoint_id)
         )
-        if endpoint is None:
-            raise NotFoundError("Endpoint not found")
-        return _to_info(endpoint)
 
 
 def _to_info(endpoint: Endpoint) -> EndpointInfo:

@@ -34,6 +34,15 @@ class ClaimedDelivery:
     lease_expires_at: datetime
 
 
+@dataclass(frozen=True)
+class Swept:
+    reclaimed: Sequence[Reclaimed]
+    # Deliveries that were waiting when their endpoint was disabled.
+    stopped: Sequence[UUID]
+    # A batch was full, so another round is worth it at once.
+    more: bool
+
+
 class DeliveryQueue:
     def __init__(
         self,
@@ -142,8 +151,12 @@ class DeliveryQueue:
         now = self._clock.now()
         return await self._database.transaction(lambda session: queue.release(session, claim, now))
 
-    async def sweep(self) -> Sequence[Reclaimed]:
-        """Take back all deliveries whose lease has expired, in short transactions."""
+    async def sweep(self) -> Swept:
+        """One round: end a batch of expired claims, then stop a batch of stale deliveries.
+
+        Only one batch of each, so that a long disable does not hold up expired leases, and so that
+        the worker can stop between rounds.
+        """
         now = self._clock.now()
 
         async def reclaim_batch(session: AsyncSession) -> Sequence[Reclaimed]:
@@ -152,12 +165,13 @@ class DeliveryQueue:
             times = [None if delay is None else now + delay for delay in delays]
             return await queue.reclaim(session, expired, times, now)
 
-        found: list[Reclaimed] = []
-        while True:
-            batch = await self._database.transaction(reclaim_batch)
-            found.extend(batch)
-            if len(batch) < queue.SWEEP_BATCH:
-                return found
+        reclaimed = await self._database.transaction(reclaim_batch)
+        stopped = await self._database.transaction(lambda session: queue.stop_stale(session, now))
+        return Swept(
+            reclaimed,
+            stopped,
+            more=len(reclaimed) == queue.SWEEP_BATCH or len(stopped) == queue.STOP_BATCH,
+        )
 
     async def count_endpoints_with_other_key(self) -> int:
         now = self._clock.now()

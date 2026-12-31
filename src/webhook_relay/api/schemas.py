@@ -16,6 +16,12 @@ class EndpointCreate(BaseModel):
     url: str
 
 
+class EndpointUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+    status: Literal["active", "disabled"]
+
+
 class EndpointResponse(BaseModel):
     id: str
     url: str

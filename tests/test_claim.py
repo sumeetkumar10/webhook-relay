@@ -2,6 +2,7 @@ import asyncio
 from collections import Counter
 from collections.abc import AsyncIterator
 from datetime import timedelta
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -235,6 +236,7 @@ async def test_claiming_does_not_block_new_events(own_database: DatabaseSettings
         (sql.LOCK_NEXT_ENDPOINT, "ix_deliveries_endpoint_id_generation_next_attempt_at_pending"),
         (sql.CLAIM_DUE, "ix_deliveries_endpoint_id_generation_next_attempt_at_pending"),
         (sql.LOCK_EXPIRED, "ix_deliveries_lease_expires_at_in_flight"),
+        (sql.STOP_STALE, "ix_deliveries_endpoint_id_generation_next_attempt_at_pending"),
     ],
 )
 async def test_queries_can_always_use_the_partial_indexes(
@@ -265,3 +267,68 @@ async def test_queries_can_always_use_the_partial_indexes(
         await connection.exec_driver_sql("DEALLOCATE q")
     assert index in plan
     assert "Seq Scan on deliveries" not in plan
+
+
+async def test_searches_read_the_index_and_not_the_backlog(world: QueueWorld) -> None:
+    """With real statistics and every plan allowed, unlike above.
+
+    One endpoint has a large backlog that a disable has stopped. Both searches look at each of 30
+    endpoints. Reading the whole table every time would soon exceed the database timeout.
+    """
+    customer_id = await world.customer()
+    backlog, *others = [await world.endpoint(customer_id) for _ in range(30)]
+    await world.deliveries(others[0], 5)
+    now, count = world.clock.now(), 20_000
+    async with world.sessions.begin() as session:
+        await session.execute(
+            text(
+                "INSERT INTO events (id, customer_id, idempotency_key, payload, payload_sha256,"
+                " created_at) SELECT gen_random_uuid(), :customer_id, 'k' || i, '{}',"
+                " decode(repeat('00', 32), 'hex'), now() FROM generate_series(1, :count) i"
+            ),
+            {"customer_id": customer_id, "count": count},
+        )
+        await session.execute(
+            text(
+                "INSERT INTO deliveries (id, customer_id, event_id, endpoint_id, status,"
+                " next_attempt_at, created_at) SELECT gen_random_uuid(), customer_id, id,"
+                " :endpoint_id, 'pending', '2026-01-01Z', now() FROM events"
+                " WHERE idempotency_key LIKE 'k%'"
+            ),
+            {"endpoint_id": backlog},
+        )
+        await session.execute(update(Endpoint).values(generation=1))
+        await session.execute(
+            text("UPDATE deliveries SET endpoint_generation = 1 WHERE endpoint_id <> :id"),
+            {"id": backlog},
+        )
+        await session.execute(text("ANALYZE"))
+
+    key_id = world.cipher.key_id
+    assert await rows_read(world, sql.LOCK_NEXT_CUSTOMER, now=now, key_id=key_id) < 1000
+    # The update may read a small table once, to find the rows of its batch.
+    assert await rows_read(world, sql.STOP_STALE, now=now, limit=500) < 1.1 * count
+    # Almost every sweep finds nothing, and then has looked at every endpoint.
+    async with world.sessions.begin() as session:
+        await session.execute(text("UPDATE deliveries SET endpoint_generation = 1"))
+        await session.execute(text("ANALYZE"))
+    assert await rows_read(world, sql.STOP_STALE, now=now, limit=500) < 1000
+
+
+async def rows_read(world: QueueWorld, statement: TextClause, **parameters: object) -> float:
+    """How many rows of deliveries a statement looks at. It is rolled back."""
+
+    def count(plan: dict[str, Any]) -> float:  # Any, because this is JSON
+        own = 0.0
+        if plan.get("Relation Name") == "deliveries" and "Scan" in plan["Node Type"]:
+            seen = plan["Actual Rows"] + plan.get("Rows Removed by Filter", 0)
+            own = seen * plan["Actual Loops"]
+        return own + sum(count(child) for child in plan.get("Plans", []))
+
+    explain = text(f"EXPLAIN (ANALYZE, FORMAT JSON) {statement.text}").bindparams(
+        *statement._bindparams.values()
+    )
+    async with world.sessions() as session:
+        plan = (await session.scalars(explain, parameters)).one()
+        await session.rollback()
+    return count(plan[0]["Plan"])
