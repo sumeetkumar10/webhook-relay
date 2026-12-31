@@ -195,7 +195,7 @@ async def test_worker_leaks_nothing(own_database: DatabaseSettings, logs: io.Str
     async with (
         queue_world(own_database, SystemClock()) as world,
         running_receiver(answer(200)) as receiver,
-        running_receiver(answer(500)) as broken,
+        running_receiver(answer(503, ["Retry-After: header-marker"])) as broken,
     ):
         customer_id = await world.customer()
         ids = []
@@ -208,7 +208,7 @@ async def test_worker_leaks_nothing(own_database: DatabaseSettings, logs: io.Str
             await session.execute(
                 update(Endpoint).where(Endpoint.id == endpoint_id).values(secret_ciphertext=b"bad")
             )
-        settings = worker_settings(own_database, world, receiver.port, broken.port)
+        settings = worker_settings(own_database, world, receiver.port, broken.port, max_attempts=1)
         async with running_worker(settings):
             await until_status(world, ids[0], "succeeded")
             await until_status(world, ids[1], "failed")
@@ -217,13 +217,19 @@ async def test_worker_leaks_nothing(own_database: DatabaseSettings, logs: io.Str
         line for line in logs.getvalue().splitlines() if not line.startswith("sqlalchemy")
     )
     assert "attempt 1: succeeded, status 200" in logged
-    assert "attempt 1: http_status, status 500" in logged
+    assert "attempt 1: http_status, status 503" in logged
     assert "the signing secret cannot be decrypted" in logged
     signature = receiver.requests[0].headers["webhook-signature"]
     secret_values = [signature.removeprefix("v1,"), settings.encryption_key.get_secret_value()]
     for secret in world.secrets.values():
         secret_values += [secret.hex(), base64.b64encode(secret).decode()]
-    for value in ("payload-marker", b"payload-marker".hex(), "url-marker", *secret_values):
+    for value in (
+        "payload-marker",
+        b"payload-marker".hex(),
+        "url-marker",
+        "header-marker",
+        *secret_values,
+    ):
         assert value not in logged
         assert value not in repr(settings)
 

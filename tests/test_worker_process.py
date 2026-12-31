@@ -119,7 +119,7 @@ socket.getaddrinfo = look_up
 """
     endpoint_id = await world.endpoint(await world.customer(), "https://hangs.example/")
     (delivery_id,) = await world.deliveries(endpoint_id)
-    settings = worker_settings(own_database, world)
+    settings = worker_settings(own_database, world, max_attempts=1)
     async with worker_process(settings, tmp_path, patch) as worker:
         await until_status(world, delivery_id, "failed")
         started = time.perf_counter()

@@ -169,6 +169,53 @@ def test_worker_times_must_fit_together(
         load_settings(WorkerSettings)
 
 
+def test_default_backoff_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The longest backoff with full jitter is exactly the limit, which is allowed."""
+    set_valid(monkeypatch)
+    settings = load_settings(WorkerSettings)
+    assert (settings.max_attempts, settings.backoff_base_seconds) == (10, 10)
+    assert (settings.backoff_factor, settings.backoff_jitter) == (4, 0.2)
+    assert (settings.backoff_max_seconds, settings.retry_after_limit_seconds) == (72_000, 86_400)
+
+
+@pytest.mark.parametrize(
+    ("changes", "named"),
+    [
+        ({"BACKOFF_BASE_SECONDS": "3", "BACKOFF_MAX_SECONDS": "2"}, "BACKOFF_BASE_SECONDS must"),
+        ({"RETRY_AFTER_LIMIT_SECONDS": "86399"}, "RETRY_AFTER_LIMIT_SECONDS must"),
+        ({"BACKOFF_JITTER": "0.21"}, "RETRY_AFTER_LIMIT_SECONDS must"),
+        ({"BACKOFF_MAX_SECONDS": "72001"}, "RETRY_AFTER_LIMIT_SECONDS must"),
+        ({"BACKOFF_FACTOR": "0.9"}, "BACKOFF_FACTOR"),
+        ({"BACKOFF_FACTOR": "nan"}, "BACKOFF_FACTOR"),
+        ({"BACKOFF_JITTER": "-0.1"}, "BACKOFF_JITTER"),
+        ({"BACKOFF_BASE_SECONDS": "0"}, "BACKOFF_BASE_SECONDS"),
+        ({"MAX_ATTEMPTS": "0"}, "MAX_ATTEMPTS"),
+    ],
+)
+def test_backoff_must_fit_together(
+    monkeypatch: pytest.MonkeyPatch, changes: dict[str, str], named: str
+) -> None:
+    set_valid(monkeypatch)
+    for name, value in changes.items():
+        monkeypatch.setenv(f"WEBHOOK_RELAY_{name}", value)
+    with pytest.raises(ConfigurationError, match=named):
+        load_settings(WorkerSettings)
+
+
+@pytest.mark.parametrize(
+    ("longest", "jitter", "limit"), [("3", "0.1", "3.3"), ("7", "0.7", "11.9")]
+)
+def test_rounding_does_not_refuse_an_equal_limit(
+    monkeypatch: pytest.MonkeyPatch, longest: str, jitter: str, limit: str
+) -> None:
+    set_valid(monkeypatch)
+    monkeypatch.setenv("WEBHOOK_RELAY_BACKOFF_BASE_SECONDS", "1")
+    monkeypatch.setenv("WEBHOOK_RELAY_BACKOFF_MAX_SECONDS", longest)
+    monkeypatch.setenv("WEBHOOK_RELAY_BACKOFF_JITTER", jitter)
+    monkeypatch.setenv("WEBHOOK_RELAY_RETRY_AFTER_LIMIT_SECONDS", limit)
+    load_settings(WorkerSettings)
+
+
 def test_bad_ca_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     set_valid(monkeypatch)
     empty = tmp_path / "empty.pem"

@@ -5,12 +5,13 @@ import random
 from collections import Counter
 from uuid import UUID
 
-from queue_world import QueueWorld, queue_world
+from queue_world import QueueWorld, queue_world, retry_policy
 from sqlalchemy import select, text
 
 from webhook_relay.clock import SystemClock
 from webhook_relay.models import Attempt, Delivery, ErrorType
 from webhook_relay.repositories.queue import Claim
+from webhook_relay.services.queue import DeliveryQueue
 from webhook_relay.settings import DatabaseSettings
 
 SEED = 20261230
@@ -29,8 +30,7 @@ class Tally:
         self.late_results_dropped = 0
 
 
-async def handle(world: QueueWorld, claim: Claim, action: str, tally: Tally) -> None:
-    queue = world.queue()
+async def handle(queue: DeliveryQueue, claim: Claim, action: str, tally: Tally) -> None:
     tally.actions[action] += 1
     match action:
         case "crash":
@@ -51,7 +51,8 @@ async def handle(world: QueueWorld, claim: Claim, action: str, tally: Tally) -> 
 
 async def work(world: QueueWorld, chance: random.Random, tally: Tally) -> None:
     queue = world.queue(
-        max_attempts=MAX_ATTEMPTS, lease_seconds=LEASE_SECONDS, retry_delay_seconds=0.01
+        policy=retry_policy(max_attempts=MAX_ATTEMPTS, base_seconds=0.01, factor=1),
+        lease_seconds=LEASE_SECONDS,
     )
     async with asyncio.TaskGroup() as tasks:
         while True:
@@ -61,7 +62,7 @@ async def work(world: QueueWorld, chance: random.Random, tally: Tally) -> None:
                 (action,) = chance.choices(
                     ["success", "failure", "crash", "release", "late"], [40, 5, 20, 15, 20]
                 )
-                tasks.create_task(handle(world, item.claim, action, tally))
+                tasks.create_task(handle(queue, item.claim, action, tally))
             await asyncio.sleep(chance.uniform(0, 0.01))
             async with world.sessions() as session:
                 unfinished = select(Delivery.id).where(Delivery.completed_at.is_(None)).limit(1)

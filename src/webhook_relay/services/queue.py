@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from http import HTTPStatus
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,6 +14,11 @@ from webhook_relay.database import Database
 from webhook_relay.models import ErrorType
 from webhook_relay.repositories import queue
 from webhook_relay.repositories.queue import Claim, Reclaimed
+from webhook_relay.retry import RetryPolicy
+from webhook_relay.retry_after import parse_retry_after
+
+# Only with these does a receiver's Retry-After count.
+ASK_TO_WAIT = frozenset({HTTPStatus.TOO_MANY_REQUESTS, HTTPStatus.SERVICE_UNAVAILABLE})
 
 
 @dataclass(frozen=True)
@@ -37,16 +43,14 @@ class DeliveryQueue:
         worker_id: UUID,
         key_id: str,
         lease_seconds: float,
-        max_attempts: int,
-        crash_retry_delay_seconds: float,
+        retry_policy: RetryPolicy,
     ) -> None:
         self._database = database
         self._clock = clock
         self._worker_id = worker_id
         self._key_id = key_id
         self._lease = timedelta(seconds=lease_seconds)
-        self._max_attempts = max_attempts
-        self._crash_retry_delay = timedelta(seconds=crash_retry_delay_seconds)
+        self._retry_policy = retry_policy
 
     async def claim(self, limit: int) -> Sequence[ClaimedDelivery] | None:
         """Claim up to this many due deliveries of the endpoint whose turn it is.
@@ -80,7 +84,7 @@ class DeliveryQueue:
             secret = EncryptedSecret(endpoint.secret_ciphertext, endpoint.secret_key_id)
             return [
                 ClaimedDelivery(
-                    claim=Claim(row.id, row.fence, row.attempt_number),
+                    claim=Claim(row.id, row.fence, row.attempt_number, row.attempt_in_budget),
                     event_id=row.event_id,
                     endpoint_id=endpoint.id,
                     url=endpoint.url,
@@ -100,22 +104,32 @@ class DeliveryQueue:
         status_code: int | None,
         error_type: ErrorType | None,
         duration_ms: int,
+        retry_after: Sequence[bytes] = (),
     ) -> bool:
-        """Store a result. Until step 4, every failure is final.
+        """Store a result. After a failure, the delivery is due again later or has failed.
 
         Returns False if the delivery was taken over, or if this result is already stored.
         """
         now = self._clock.now()
         failure_reason = None
+        retry_at = None
         if error_type is ErrorType.SECRET_ERROR:
             failure_reason = "secret_error"
+        elif status_code == HTTPStatus.GONE:
+            failure_reason = "gone"
         elif error_type is not None:
-            failure_reason = "attempts_exhausted"
+            asked = parse_retry_after(retry_after, now) if status_code in ASK_TO_WAIT else 0
+            delay = self._retry_policy.delay(claim.attempt_in_budget, asked)
+            if delay is None:
+                failure_reason = "attempts_exhausted"
+            else:
+                retry_at = now + delay
         return await self._database.transaction(
             lambda session: queue.finish(
                 session,
                 claim,
                 failure_reason=failure_reason,
+                retry_at=retry_at,
                 status_code=status_code,
                 error_type=error_type,
                 duration_ms=duration_ms,
@@ -131,14 +145,16 @@ class DeliveryQueue:
     async def sweep(self) -> Sequence[Reclaimed]:
         """Take back all deliveries whose lease has expired, in short transactions."""
         now = self._clock.now()
-        retry_at = now + self._crash_retry_delay
+
+        async def reclaim_batch(session: AsyncSession) -> Sequence[Reclaimed]:
+            expired = await queue.lock_expired(session, now)
+            delays = [self._retry_policy.delay(claim.attempt_in_budget) for claim in expired]
+            times = [None if delay is None else now + delay for delay in delays]
+            return await queue.reclaim(session, expired, times, now)
+
         found: list[Reclaimed] = []
         while True:
-            batch = await self._database.transaction(
-                lambda session: queue.reclaim_expired(
-                    session, max_attempts=self._max_attempts, now=now, retry_at=retry_at
-                )
-            )
+            batch = await self._database.transaction(reclaim_batch)
             found.extend(batch)
             if len(batch) < queue.SWEEP_BATCH:
                 return found

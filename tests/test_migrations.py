@@ -7,7 +7,7 @@ import pytest
 from alembic import command
 from alembic.util import CommandError
 from conftest import TestCustomer, alembic_config, create_customer, temporary_database
-from queue_world import queue_world
+from queue_world import queue_world, retry_policy
 from sqlalchemy import Connection, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -438,8 +438,7 @@ def test_deliveries_of_step_2_can_be_claimed(postgres_server: DatabaseSettings) 
                 worker_id=uuid4(),
                 key_id="unused",  # what insert_endpoint stores
                 lease_seconds=45,
-                max_attempts=10,
-                crash_retry_delay_seconds=10,
+                retry_policy=retry_policy(),
             )
             claimed = await queue.claim(10)
             return [(item.claim.fence, item.claim.attempt_number) for item in claimed or []]

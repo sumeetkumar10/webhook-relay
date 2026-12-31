@@ -65,16 +65,56 @@ async def test_signed_delivery_of_the_exact_bytes(
     assert request.headers["webhook-signature"] == expected["webhook-signature"]
 
 
-async def test_failed_attempt_is_final_for_now(
+async def test_receiver_that_recovers_gets_the_event(
+    world: QueueWorld, own_database: DatabaseSettings
+) -> None:
+    async def fail_twice(request: Request, writer: asyncio.StreamWriter) -> None:
+        await answer(204 if len(receiver.requests) == 3 else 500)(request, writer)
+
+    async with running_receiver(fail_twice) as receiver:
+        endpoint_id = await world.endpoint(await world.customer(), url_of(receiver))
+        (delivery_id,) = await world.deliveries(endpoint_id, payload=b'{ "a": 1}')
+        async with running_worker(worker_settings(own_database, world, receiver.port)):
+            await until_status(world, delivery_id, "succeeded")
+    attempts = await world.attempts(delivery_id)
+    assert [(attempt.outcome, attempt.status_code) for attempt in attempts] == [
+        ("failed", 500),
+        ("failed", 500),
+        ("succeeded", 204),
+    ]
+    # The same event, so that the receiver can recognise it.
+    assert {request.body for request in receiver.requests} == {b'{ "a": 1}'}
+    assert len({request.headers["webhook-id"] for request in receiver.requests}) == 1
+
+
+async def test_receiver_that_never_recovers_uses_up_the_attempts(
     world: QueueWorld, own_database: DatabaseSettings
 ) -> None:
     async with running_receiver(answer(500)) as receiver:
         endpoint_id = await world.endpoint(await world.customer(), url_of(receiver))
         (delivery_id,) = await world.deliveries(endpoint_id)
-        async with running_worker(worker_settings(own_database, world, receiver.port)):
+        settings = worker_settings(own_database, world, receiver.port, max_attempts=3)
+        async with running_worker(settings):
             await until_status(world, delivery_id, "failed")
+            await asyncio.sleep(0.2)
     row = await world.delivery(delivery_id)
-    assert (row.failure_reason, receiver.connections) == ("attempts_exhausted", 1)
+    assert (row.failure_reason, receiver.connections) == ("attempts_exhausted", 3)
+
+
+async def test_retry_after_of_a_real_response(
+    world: QueueWorld, own_database: DatabaseSettings
+) -> None:
+    async with running_receiver(answer(429, ["Retry-After: 3600"])) as receiver:
+        endpoint_id = await world.endpoint(await world.customer(), url_of(receiver))
+        (delivery_id,) = await world.deliveries(endpoint_id)
+        async with running_worker(worker_settings(own_database, world, receiver.port)):
+            await until(lambda: len(receiver.requests) == 1)
+            await until_status(world, delivery_id, "pending")
+    row = await world.delivery(delivery_id)
+    (attempt,) = await world.attempts(delivery_id)
+    assert row.next_attempt_at is not None
+    assert attempt.finished_at is not None
+    assert (row.next_attempt_at - attempt.finished_at).total_seconds() == 3600
 
 
 async def test_no_connection_is_held_while_sending(

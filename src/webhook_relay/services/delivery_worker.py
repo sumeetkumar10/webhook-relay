@@ -190,6 +190,7 @@ class DeliveryWorker:
                 status_code=result.status_code,
                 error_type=result.error_type,
                 duration_ms=result.duration_ms,
+                retry_after=result.retry_after,
             ),
             delivery,
         )

@@ -107,6 +107,16 @@ async def test_dns_that_changes_between_lookups(dns: FakeDns) -> None:
     assert dns.lookups == [HOST]
 
 
+async def test_retry_after_is_handed_on_as_it_came() -> None:
+    headers = ["Retry-After: 5", "retry-after: -7", "RETRY-AFTER: " + "9" * 5000]
+    async with running_receiver(answer(503, headers)) as receiver:
+        client = make_client(Receiver("127.0.0.1", receiver.port))
+        result = await client.post(f"http://127.0.0.1:{receiver.port}/", {}, b"{}")
+    assert (result.status_code, result.error_type) == (503, ErrorType.HTTP_STATUS)
+    assert result.retry_after == (b"5", b"-7", b"9" * 5000)
+    assert "999" not in repr(result)
+
+
 @pytest.mark.parametrize(
     "answers",
     [["127.0.0.1"], [PUBLIC, "10.0.0.1"], ["10.0.0.1", PUBLIC], [PUBLIC, "::1"], ["fd00::1"]],

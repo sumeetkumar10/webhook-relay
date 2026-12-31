@@ -9,7 +9,7 @@ import asyncio
 import ssl
 import time
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from ipaddress import ip_address
 from pathlib import Path
 
@@ -34,6 +34,8 @@ class SendResult:
     status_code: int | None
     error_type: ErrorType | None
     duration_ms: int
+    # The raw values of every Retry-After header. Untrusted, so they are never logged or stored.
+    retry_after: tuple[bytes, ...] = field(default=(), repr=False)
 
 
 class _NotSentError(Exception):
@@ -86,7 +88,7 @@ class WebhookClient:
         if exchange.status_code is not None and not 200 <= exchange.status_code <= 299:
             error_type = ErrorType.HTTP_STATUS
         duration_ms = round((time.perf_counter() - started) * 1000)
-        return SendResult(exchange.status_code, error_type, duration_ms)
+        return SendResult(exchange.status_code, error_type, duration_ms, exchange.retry_after)
 
     async def _send(
         self,
@@ -159,6 +161,7 @@ class _Exchange:
 
     connected = False
     status_code: int | None = None
+    retry_after: tuple[bytes, ...] = ()
 
 
 class _PinnedBackend(httpcore.AsyncNetworkBackend):
@@ -250,6 +253,10 @@ class _PinnedTransport(httpx.AsyncBaseTransport):
         )
         # Noted here, because httpx still looks at the headers and may refuse them.
         self._exchange.status_code = response.status
+        # From httpcore, because httpx joins repeated headers into one string.
+        self._exchange.retry_after = tuple(
+            value for name, value in response.headers if name.lower() == b"retry-after"
+        )
         return httpx.Response(
             response.status, headers=response.headers, stream=_ResponseStream(response)
         )

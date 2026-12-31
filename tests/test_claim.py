@@ -31,7 +31,7 @@ async def test_claim_starts_an_attempt_with_a_lease(world: QueueWorld, clock: Ma
     _, endpoint_id, (delivery_id,) = await world.new_target()
     claimed = await claim_one(world.queue())
     row = await world.delivery(delivery_id)
-    assert claimed.claim == sql.Claim(delivery_id, fence=1, attempt_number=1)
+    assert claimed.claim == sql.Claim(delivery_id, fence=1, attempt_number=1, attempt_in_budget=1)
     assert (claimed.event_id, claimed.endpoint_id) == (row.event_id, endpoint_id)
     assert (claimed.url, claimed.payload) == ("https://customer.example/", b"{}")
     assert world.cipher.decrypt(claimed.secret, endpoint_id) == world.secrets[endpoint_id]
@@ -234,7 +234,7 @@ async def test_claiming_does_not_block_new_events(own_database: DatabaseSettings
         (sql.LOCK_NEXT_CUSTOMER, "ix_deliveries_endpoint_id_generation_next_attempt_at_pending"),
         (sql.LOCK_NEXT_ENDPOINT, "ix_deliveries_endpoint_id_generation_next_attempt_at_pending"),
         (sql.CLAIM_DUE, "ix_deliveries_endpoint_id_generation_next_attempt_at_pending"),
-        (sql.RECLAIM_EXPIRED, "ix_deliveries_lease_expires_at_in_flight"),
+        (sql.LOCK_EXPIRED, "ix_deliveries_lease_expires_at_in_flight"),
     ],
 )
 async def test_queries_can_always_use_the_partial_indexes(
@@ -243,9 +243,9 @@ async def test_queries_can_always_use_the_partial_indexes(
     """Also with a generic plan, which Postgres may choose once a statement is prepared."""
     names = sorted(statement.compile().params)
     types = {
-        **dict.fromkeys(("now", "lease_expires_at", "retry_at"), "timestamptz"),
+        **dict.fromkeys(("now", "lease_expires_at"), "timestamptz"),
         **dict.fromkeys(("customer_id", "endpoint_id", "worker_id"), "uuid"),
-        **dict.fromkeys(("limit", "max_attempts", "generation"), "bigint"),
+        **dict.fromkeys(("limit", "generation"), "bigint"),
         "key_id": "text",
     }
     query = statement.text
