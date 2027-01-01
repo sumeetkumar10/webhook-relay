@@ -9,12 +9,22 @@ services:
     environment: *allow-receiver
 
   worker:
-    environment: *allow-receiver
+    environment:
+      <<: *allow-receiver
+      # Three attempts within a few seconds. The defaults spread ten attempts over about 55 hours.
+      WEBHOOK_RELAY_BACKOFF_BASE_SECONDS: 1
+      WEBHOOK_RELAY_MAX_ATTEMPTS: 3
 
   receiver:
     image: webhook-relay:local
     # The image has only Python in common with the receiver, which is not part of it.
-    command: ["python", "-I", "/receiver.py", "--host", "0.0.0.0", "--delay", "${RECEIVER_DELAY:-0}"]
+    command:
+      - python
+      - -I
+      - /receiver.py
+      - --host=0.0.0.0
+      - --delay=${RECEIVER_DELAY:-0}
+      - --status=${RECEIVER_STATUS:-204}
     environment:
       RECEIVER_SECRET: ${RECEIVER_SECRET:-}
     volumes:

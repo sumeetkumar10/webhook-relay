@@ -23,6 +23,7 @@ from webhook_relay.services.deliveries import DeliveryService
 from webhook_relay.services.endpoints import EndpointService
 from webhook_relay.services.events import EventService
 from webhook_relay.services.readiness import ReadinessService
+from webhook_relay.services.replay import ReplayService
 from webhook_relay.settings import ApiSettings, ConfigurationError, load_settings
 
 logger = logging.getLogger(__name__)
@@ -81,6 +82,12 @@ def create_app(settings: ApiSettings, clock: Clock | None = None) -> FastAPI:
         ),
         events=EventService(database, clock),
         deliveries=DeliveryService(database),
+        replay=ReplayService(
+            database,
+            clock,
+            batch_size=settings.replay_batch_size,
+            call_limit=settings.replay_call_limit,
+        ),
     )
     app.add_middleware(CloseUnreadBodyMiddleware)
     app.add_middleware(RequestLogMiddleware)

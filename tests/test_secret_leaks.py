@@ -164,6 +164,33 @@ async def test_event_payload_and_key_do_not_leak(
             assert marker not in text_seen
 
 
+async def test_query_parameters_and_reasons_do_not_leak(
+    database: DatabaseSettings, customer: TestCustomer, logs: io.StringIO
+) -> None:
+    """What a client puts into the new routes is neither logged nor repeated."""
+    endpoint = f"ep_{'0' * 32}"
+    async with running_client(create_app(api_settings(database))) as client:
+        responses = [
+            await client.get(f"/v1/endpoints?cursor={'marker' * 4}", headers=customer.auth),
+            await client.get("/v1/deliveries?status=marker", headers=customer.auth),
+            await client.get("/v1/deliveries?status=failed&marker=1", headers=customer.auth),
+            await client.post("/v1/deliveries/dlv_marker/replay", headers=customer.auth),
+            await client.patch(
+                f"/v1/endpoints/{endpoint}", json={"status": "marker"}, headers=customer.auth
+            ),
+            await client.post(
+                f"/v1/endpoints/{endpoint}/replay-failed",
+                json={"failure_reason": "marker"},
+                headers=customer.auth,
+            ),
+        ]
+    assert [response.status_code for response in responses] == [400, 400, 400, 404, 422, 400]
+    logged = logs.getvalue()
+    assert "POST /v1/endpoints/{endpoint_id}/replay-failed 400" in logged
+    for text_seen in (logged, *(response.text for response in responses)):
+        assert "marker" not in text_seen
+
+
 def format_error(error: Exception) -> str:
     return SafeFormatter().formatException((type(error), error, None))
 
@@ -195,7 +222,7 @@ async def test_worker_leaks_nothing(own_database: DatabaseSettings, logs: io.Str
     async with (
         queue_world(own_database, SystemClock()) as world,
         running_receiver(answer(200)) as receiver,
-        running_receiver(answer(500)) as broken,
+        running_receiver(answer(503, ["Retry-After: header-marker"])) as broken,
     ):
         customer_id = await world.customer()
         ids = []
@@ -208,7 +235,7 @@ async def test_worker_leaks_nothing(own_database: DatabaseSettings, logs: io.Str
             await session.execute(
                 update(Endpoint).where(Endpoint.id == endpoint_id).values(secret_ciphertext=b"bad")
             )
-        settings = worker_settings(own_database, world, receiver.port, broken.port)
+        settings = worker_settings(own_database, world, receiver.port, broken.port, max_attempts=1)
         async with running_worker(settings):
             await until_status(world, ids[0], "succeeded")
             await until_status(world, ids[1], "failed")
@@ -217,13 +244,19 @@ async def test_worker_leaks_nothing(own_database: DatabaseSettings, logs: io.Str
         line for line in logs.getvalue().splitlines() if not line.startswith("sqlalchemy")
     )
     assert "attempt 1: succeeded, status 200" in logged
-    assert "attempt 1: http_status, status 500" in logged
+    assert "attempt 1: http_status, status 503" in logged
     assert "the signing secret cannot be decrypted" in logged
     signature = receiver.requests[0].headers["webhook-signature"]
     secret_values = [signature.removeprefix("v1,"), settings.encryption_key.get_secret_value()]
     for secret in world.secrets.values():
         secret_values += [secret.hex(), base64.b64encode(secret).decode()]
-    for value in ("payload-marker", b"payload-marker".hex(), "url-marker", *secret_values):
+    for value in (
+        "payload-marker",
+        b"payload-marker".hex(),
+        "url-marker",
+        "header-marker",
+        *secret_values,
+    ):
         assert value not in logged
         assert value not in repr(settings)
 

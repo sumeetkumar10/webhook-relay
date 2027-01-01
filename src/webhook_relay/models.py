@@ -69,17 +69,21 @@ class Endpoint(Base):
         UniqueConstraint("customer_id", "id"),
         CheckConstraint("status IN ('active', 'disabled')", name="status"),
         CheckConstraint(f"char_length(url) <= {MAX_URL_LENGTH}", name="url_length"),
+        CheckConstraint("generation >= 0", name="generation"),
         Index(
             "ix_endpoints_customer_id_active",
             "customer_id",
             postgresql_where=text("status = 'active'"),
         ),
+        Index("ix_endpoints_customer_id_created_at_id", "customer_id", "created_at", "id"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)
     customer_id: Mapped[UUID] = mapped_column(ForeignKey("customers.id"))
     url: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(Text)
+    # Goes up at every disable. Deliveries of an older generation are never claimed again.
+    generation: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
     secret_ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
     secret_key_id: Mapped[str] = mapped_column(Text)
     last_claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -139,11 +143,27 @@ class Delivery(Base):
             "fence >= 0 AND attempts_in_budget >= 0 AND attempts_in_budget <= attempts_total",
             name="counters",
         ),
+        CheckConstraint("endpoint_generation >= 0", name="endpoint_generation"),
         Index(
-            "ix_deliveries_endpoint_id_next_attempt_at_pending",
+            "ix_deliveries_endpoint_id_generation_next_attempt_at_pending",
             "endpoint_id",
+            "endpoint_generation",
             "next_attempt_at",
             postgresql_where=text("status = 'pending'"),
+        ),
+        Index(
+            "ix_deliveries_customer_id_completed_at_id_failed",
+            "customer_id",
+            "completed_at",
+            "id",
+            postgresql_where=text("status = 'failed'"),
+        ),
+        Index(
+            "ix_deliveries_endpoint_id_completed_at_id_failed",
+            "endpoint_id",
+            "completed_at",
+            "id",
+            postgresql_where=text("status = 'failed'"),
         ),
         Index(
             "ix_deliveries_lease_expires_at_in_flight",
@@ -156,6 +176,8 @@ class Delivery(Base):
     customer_id: Mapped[UUID]
     event_id: Mapped[UUID]
     endpoint_id: Mapped[UUID]
+    # The generation of the endpoint when this was created or last replayed.
+    endpoint_generation: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
     status: Mapped[str] = mapped_column(Text)
     # Null exactly when the status is final. In flight, it is still the time when it became due.
     next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

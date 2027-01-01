@@ -33,6 +33,12 @@ async def test_postgres_down() -> None:
             await client.get(f"/v1/endpoints/ep_{'0' * 32}", headers=headers),
             await client.post("/v1/endpoints", json=BODY, headers=headers),
             await client.get(f"/v1/deliveries/dlv_{'0' * 32}", headers=headers),
+            await client.get("/v1/deliveries?status=failed", headers=headers),
+            await client.patch(
+                f"/v1/endpoints/ep_{'0' * 32}", json={"status": "disabled"}, headers=headers
+            ),
+            await client.post(f"/v1/deliveries/dlv_{'0' * 32}/replay", headers=headers),
+            await client.post(f"/v1/endpoints/ep_{'0' * 32}/replay-failed", headers=headers),
         ):
             assert (response.status_code, response.json()) == (503, UNAVAILABLE)
         # Without a key there is nothing to look up.
@@ -63,7 +69,7 @@ async def test_connection_dropped_during_a_request(
     assert (response.status_code, response.json()) == (503, UNAVAILABLE)
     # The next request gets a new connection, and nothing was stored.
     listed = await client.get("/v1/endpoints", headers=customer.auth)
-    assert (listed.status_code, listed.json()) == (200, {"endpoints": []})
+    assert (listed.status_code, listed.json()) == (200, {"endpoints": [], "next_cursor": None})
 
 
 async def test_constraint_error_stays_500(
@@ -79,7 +85,7 @@ async def test_constraint_error_stays_500(
 async def test_programming_error_stays_500(
     client: httpx.AsyncClient, customer: TestCustomer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def broken(session: AsyncSession, _: UUID) -> None:
+    async def broken(session: AsyncSession, _: UUID, **__: object) -> None:
         await session.execute(text("SELECT no_such_column FROM endpoints"))
 
     monkeypatch.setattr(endpoints, "list_for_customer", broken)

@@ -37,7 +37,7 @@ async def test_secret_is_shown_once(database: DatabaseSettings, customer: TestCu
         "updated_at": "2026-01-02T03:04:05Z",
     }
     assert one.json() == created
-    assert every.json() == {"endpoints": [created]}
+    assert every.json() == {"endpoints": [created], "next_cursor": None}
     assert "whsec_" not in one.text + every.text
 
 
@@ -82,7 +82,7 @@ async def test_unacceptable_url(
     assert response.json()["error"]["code"] == "invalid_url"
     assert "hidden" not in response.text
     listed = await client.get("/v1/endpoints", headers=customer.auth)
-    assert listed.json() == {"endpoints": []}
+    assert listed.json() == {"endpoints": [], "next_cursor": None}
 
 
 async def test_url_that_is_not_valid_unicode(

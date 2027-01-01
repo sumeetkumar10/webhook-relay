@@ -43,10 +43,13 @@ def verify(secret: bytes, headers: Message, body: bytes, now: float) -> str | No
 class Receiver(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address: tuple[str, int], secret: bytes, delay_seconds: float) -> None:
+    def __init__(
+        self, address: tuple[str, int], secret: bytes, delay_seconds: float, status: int
+    ) -> None:
         super().__init__(address, Handler)
         self.secret = secret
         self.delay_seconds = delay_seconds
+        self.status = status
         self.seen: set[str] = set()
         self.lock = threading.Lock()
 
@@ -66,6 +69,12 @@ class Handler(BaseHTTPRequestHandler):
             self._answer(400)
             return
         message_id = self.headers["webhook-id"]
+        status = self.server.status
+        if not 200 <= status <= 299:
+            # Not remembered, because a receiver that fails has not done its work.
+            print(f"verified: {message_id}, {len(body)} bytes, answering {status}", flush=True)
+            self._answer(status)
+            return
         with self.server.lock:
             repeated = message_id in self.server.seen
             self.server.seen.add(message_id)
@@ -73,7 +82,7 @@ class Handler(BaseHTTPRequestHandler):
         kind = "duplicate" if repeated else "new"
         print(f"verified: {message_id}, {len(body)} bytes, {kind}", flush=True)
         time.sleep(self.server.delay_seconds)
-        self._answer(204)
+        self._answer(status)
 
     def _answer(self, status: int) -> None:
         self.send_response(status)
@@ -100,8 +109,11 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--delay", type=float, default=0, metavar="SECONDS", help="answer slowly")
+    parser.add_argument("--status", type=int, default=204, help="answer, such as 500 to fail")
     arguments = parser.parse_args()
-    receiver = Receiver((arguments.host, arguments.port), read_secret(), arguments.delay)
+    receiver = Receiver(
+        (arguments.host, arguments.port), read_secret(), arguments.delay, arguments.status
+    )
     print(f"listening on port {receiver.server_address[1]}", flush=True)
     receiver.serve_forever()
 

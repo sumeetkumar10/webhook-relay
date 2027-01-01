@@ -115,7 +115,7 @@ async def test_limit_covers_a_query_that_waits_for_a_lock(
         response = await request_in_time(client_with_limit, "POST", customer)
         assert response.status_code == 503
     listed = await client_with_limit.get("/v1/endpoints", headers=customer.auth)
-    assert listed.json() == {"endpoints": []}
+    assert listed.json() == {"endpoints": [], "next_cursor": None}
 
 
 async def test_limit_covers_waiting_for_a_connection(

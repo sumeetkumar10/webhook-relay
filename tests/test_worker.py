@@ -2,6 +2,7 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator, Mapping
+from uuid import uuid4
 
 import pytest
 from postgres_faults import FreezableProxy
@@ -17,6 +18,7 @@ from webhook_relay.errors import DatabaseUnavailableError
 from webhook_relay.ids import IdPrefix, format_id
 from webhook_relay.models import Endpoint
 from webhook_relay.services.delivery_worker import DeliveryWorker
+from webhook_relay.services.queue import Swept
 from webhook_relay.settings import DatabaseSettings
 from webhook_relay.signing import sign
 
@@ -65,16 +67,56 @@ async def test_signed_delivery_of_the_exact_bytes(
     assert request.headers["webhook-signature"] == expected["webhook-signature"]
 
 
-async def test_failed_attempt_is_final_for_now(
+async def test_receiver_that_recovers_gets_the_event(
+    world: QueueWorld, own_database: DatabaseSettings
+) -> None:
+    async def fail_twice(request: Request, writer: asyncio.StreamWriter) -> None:
+        await answer(204 if len(receiver.requests) == 3 else 500)(request, writer)
+
+    async with running_receiver(fail_twice) as receiver:
+        endpoint_id = await world.endpoint(await world.customer(), url_of(receiver))
+        (delivery_id,) = await world.deliveries(endpoint_id, payload=b'{ "a": 1}')
+        async with running_worker(worker_settings(own_database, world, receiver.port)):
+            await until_status(world, delivery_id, "succeeded")
+    attempts = await world.attempts(delivery_id)
+    assert [(attempt.outcome, attempt.status_code) for attempt in attempts] == [
+        ("failed", 500),
+        ("failed", 500),
+        ("succeeded", 204),
+    ]
+    # The same event, so that the receiver can recognise it.
+    assert {request.body for request in receiver.requests} == {b'{ "a": 1}'}
+    assert len({request.headers["webhook-id"] for request in receiver.requests}) == 1
+
+
+async def test_receiver_that_never_recovers_uses_up_the_attempts(
     world: QueueWorld, own_database: DatabaseSettings
 ) -> None:
     async with running_receiver(answer(500)) as receiver:
         endpoint_id = await world.endpoint(await world.customer(), url_of(receiver))
         (delivery_id,) = await world.deliveries(endpoint_id)
-        async with running_worker(worker_settings(own_database, world, receiver.port)):
+        settings = worker_settings(own_database, world, receiver.port, max_attempts=3)
+        async with running_worker(settings):
             await until_status(world, delivery_id, "failed")
+            await asyncio.sleep(0.2)
     row = await world.delivery(delivery_id)
-    assert (row.failure_reason, receiver.connections) == ("attempts_exhausted", 1)
+    assert (row.failure_reason, receiver.connections) == ("attempts_exhausted", 3)
+
+
+async def test_retry_after_of_a_real_response(
+    world: QueueWorld, own_database: DatabaseSettings
+) -> None:
+    async with running_receiver(answer(429, ["Retry-After: 3600"])) as receiver:
+        endpoint_id = await world.endpoint(await world.customer(), url_of(receiver))
+        (delivery_id,) = await world.deliveries(endpoint_id)
+        async with running_worker(worker_settings(own_database, world, receiver.port)):
+            await until(lambda: len(receiver.requests) == 1)
+            await until_status(world, delivery_id, "pending")
+    row = await world.delivery(delivery_id)
+    (attempt,) = await world.attempts(delivery_id)
+    assert row.next_attempt_at is not None
+    assert attempt.finished_at is not None
+    assert (row.next_attempt_at - attempt.finished_at).total_seconds() == 3600
 
 
 async def test_no_connection_is_held_while_sending(
@@ -426,6 +468,29 @@ async def test_stop_finishes_what_was_sent_and_releases_the_rest(
     assert [row.attempts_total for row in rows] == [1] * 3 + [0] * 6
     assert [row.fence for row in rows] == [1] * 3 + [2] * 3 + [0] * 3
     assert len(receiver.requests) == 3
+
+
+async def test_stop_does_not_wait_for_a_long_sweep(
+    world: QueueWorld, own_database: DatabaseSettings
+) -> None:
+    """As after disabling an endpoint with a huge backlog: every round finds another full batch."""
+    rounds = 0
+
+    def always_more(worker: DeliveryWorker) -> None:
+        async def endless_sweep() -> Swept:
+            nonlocal rounds
+            rounds += 1
+            await asyncio.sleep(0.01)
+            return Swept([], [uuid4()], more=True)
+
+        worker._queue.sweep = endless_sweep  # type: ignore[method-assign]
+
+    # A pause between rounds would be as long as the test.
+    settings = worker_settings(own_database, world, 1, sweep_interval_seconds=60)
+    async with running_worker(settings, prepare=always_more):
+        await until(lambda: rounds > 5)
+        started = time.perf_counter()
+    assert time.perf_counter() - started < 1
 
 
 async def test_worker_is_idle_without_work(

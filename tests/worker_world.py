@@ -29,7 +29,8 @@ FAST: dict[str, object] = {
     "lease_seconds": 3.2,
     "poll_interval_seconds": 0.05,
     "sweep_interval_seconds": 0.05,
-    "crash_retry_delay_seconds": 0.0,
+    "backoff_base_seconds": 0.01,
+    "backoff_factor": 1.0,
 }
 
 
@@ -98,6 +99,11 @@ class WorkerProcess:
 
     def terminate(self) -> None:
         self.process.send_signal(signal.SIGTERM)
+
+    async def kill(self) -> None:
+        """SIGKILL: the process gets no chance to clean up."""
+        self.process.kill()
+        assert await self.process.wait() == -signal.SIGKILL
 
     async def exit_code(self, seconds: float) -> int:
         async with asyncio.timeout(seconds):

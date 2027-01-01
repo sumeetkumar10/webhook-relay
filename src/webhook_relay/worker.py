@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import random
 import signal
 import sys
 from uuid import uuid4
@@ -14,6 +15,7 @@ from webhook_relay.clock import Clock, SystemClock
 from webhook_relay.crypto import SecretCipher
 from webhook_relay.database import Database, close_engine, create_engine
 from webhook_relay.logging import configure_logging
+from webhook_relay.retry import Randomness, RetryPolicy
 from webhook_relay.services.delivery_worker import DeliveryWorker, WorkerOptions
 from webhook_relay.services.queue import DeliveryQueue
 from webhook_relay.settings import (
@@ -58,7 +60,10 @@ async def _run(settings: WorkerSettings) -> bool:
 
 
 def create_worker(
-    settings: WorkerSettings, database: Database, clock: Clock | None = None
+    settings: WorkerSettings,
+    database: Database,
+    clock: Clock | None = None,
+    randomness: Randomness = random.random,
 ) -> DeliveryWorker:
     clock = clock or SystemClock()
     cipher = SecretCipher(settings.encryption_key_bytes())
@@ -69,8 +74,15 @@ def create_worker(
             worker_id=uuid4(),
             key_id=cipher.key_id,
             lease_seconds=settings.lease_seconds,
-            max_attempts=settings.max_attempts,
-            crash_retry_delay_seconds=settings.crash_retry_delay_seconds,
+            retry_policy=RetryPolicy(
+                max_attempts=settings.max_attempts,
+                base_seconds=settings.backoff_base_seconds,
+                factor=settings.backoff_factor,
+                max_seconds=settings.backoff_max_seconds,
+                jitter=settings.backoff_jitter,
+                retry_after_limit_seconds=settings.retry_after_limit_seconds,
+                random=randomness,
+            ),
         ),
         cipher,
         WebhookClient(

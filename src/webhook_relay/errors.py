@@ -28,6 +28,14 @@ class EndpointLimitError(WebhookRelayError):
     """The customer already has the maximum number of active endpoints."""
 
 
+class EndpointDisabledError(WebhookRelayError):
+    """Deliveries of a disabled endpoint cannot be replayed."""
+
+
+class DeliveryNotFailedError(WebhookRelayError):
+    """Only failed deliveries can be replayed."""
+
+
 class InvalidPayloadError(WebhookRelayError):
     """An event payload is not strict JSON. The message never repeats any of it."""
 

@@ -4,7 +4,7 @@ A webhook delivery service, built in steps with Python, FastAPI and PostgreSQL. 
 sends an event once, and the service stores it, signs it and delivers it to each of the customer's
 endpoints, with retries and replay.
 
-**Status: step 3 of 7. It accepts events and delivers them.** What works today:
+**Status: step 4 of 7. It accepts events, delivers them, retries and replays.** What works today:
 
 - Creating customers and API keys, and revoking keys, from the command line
 - Registering and reading endpoints over HTTP. Each endpoint gets a signing secret, which is shown
@@ -13,12 +13,17 @@ endpoints, with retries and replay.
   again with the same idempotency key is safe.
 - Delivering events, signed as [Standard Webhooks](https://www.standardwebhooks.com/) describes. Several
   workers can share the work. If one crashes, another takes over when its lease expires.
+- Retrying failed deliveries: up to 10 attempts over about 55 hours, with growing and slightly random waits.
+  A receiver can ask for a longer wait with `Retry-After`.
+- Listing deliveries that failed for good, and replaying one of them or all of an endpoint
+- Disabling and enabling endpoints. Disabling is fast with any backlog, and enabling never releases a burst of
+  old events. They are in the failed list and can be replayed.
 - Refusing to connect to private and internal addresses, checked again for every attempt
 - Reading an event, its deliveries and their attempts
 - Health and readiness checks
 
-**Not yet: retries.** Until step 4, one bad answer or timeout marks a delivery as `failed` for good, and it
-cannot be replayed. Only attempts that were lost with a crashed worker are repeated.
+**Not yet: limits on requests in flight.** Until step 5, one slow endpoint can use all send slots of the
+workers.
 
 The design, its trade-offs and the remaining steps are in [docs/PLAN.md](docs/PLAN.md).
 
@@ -95,6 +100,64 @@ with Compose, and [uv](https://docs.astral.sh/uv/) with Python 3.12. The devcont
    curl http://localhost:8000/v1/events/evt_... -H "Authorization: Bearer whr_..."
    curl http://localhost:8000/v1/deliveries/dlv_... -H "Authorization: Bearer whr_..."
    ```
+
+### When a receiver fails
+
+[compose.demo.yaml](compose.demo.yaml) also shortens the retries: 3 attempts, 1 and 4 seconds apart. The
+defaults are far more patient.
+
+1. Start the same receiver again, now answering every webhook with `500`.
+
+   ```bash
+   RECEIVER_SECRET=whsec_... RECEIVER_STATUS=500 docker compose up --detach --wait receiver
+   ```
+
+2. Send another event, with a new `Idempotency-Key`.
+
+   ```bash
+   curl http://localhost:8000/v1/events \
+     -H "Authorization: Bearer whr_..." \
+     -H "Content-Type: application/json" \
+     -H "Idempotency-Key: order-1002-paid" \
+     -d '{"type":"order.paid","data":{"order_id":"1002"}}'
+   ```
+
+3. After about 10 seconds, the receiver has seen it three times, always with the same id.
+
+   ```bash
+   docker compose logs receiver
+   ```
+
+   ```text
+   receiver-1  | listening on port 8080
+   receiver-1  | verified: evt_..., 48 bytes, answering 500
+   receiver-1  | verified: evt_..., 48 bytes, answering 500
+   receiver-1  | verified: evt_..., 48 bytes, answering 500
+   ```
+
+4. The delivery is now in the failed list, with the reason `attempts_exhausted`.
+
+   ```bash
+   curl "http://localhost:8000/v1/deliveries?status=failed" -H "Authorization: Bearer whr_..."
+   ```
+
+5. Repair the receiver, and replay the delivery.
+
+   ```bash
+   RECEIVER_SECRET=whsec_... docker compose up --detach --wait receiver
+   curl -X POST http://localhost:8000/v1/deliveries/dlv_.../replay -H "Authorization: Bearer whr_..."
+   ```
+
+6. Read it again. Its status is `succeeded`, and all four attempts are still there.
+
+   ```bash
+   curl http://localhost:8000/v1/deliveries/dlv_... -H "Authorization: Bearer whr_..."
+   ```
+
+`POST /v1/endpoints/ep_.../replay-failed` replays all failed deliveries of an endpoint, and
+`PATCH /v1/endpoints/ep_...` with `{"status": "disabled"}` stops them.
+
+### More
 
 The API is described at <http://localhost:8000/docs>. `docker compose down` stops everything and keeps
 the data. After `unset COMPOSE_FILE`, the next `docker compose up` uses the strict defaults again, and

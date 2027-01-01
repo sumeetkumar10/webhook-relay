@@ -2,6 +2,7 @@ import asyncio
 from collections import Counter
 from collections.abc import AsyncIterator
 from datetime import timedelta
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -31,7 +32,7 @@ async def test_claim_starts_an_attempt_with_a_lease(world: QueueWorld, clock: Ma
     _, endpoint_id, (delivery_id,) = await world.new_target()
     claimed = await claim_one(world.queue())
     row = await world.delivery(delivery_id)
-    assert claimed.claim == sql.Claim(delivery_id, fence=1, attempt_number=1)
+    assert claimed.claim == sql.Claim(delivery_id, fence=1, attempt_number=1, attempt_in_budget=1)
     assert (claimed.event_id, claimed.endpoint_id) == (row.event_id, endpoint_id)
     assert (claimed.url, claimed.payload) == ("https://customer.example/", b"{}")
     assert world.cipher.decrypt(claimed.secret, endpoint_id) == world.secrets[endpoint_id]
@@ -140,6 +141,23 @@ async def test_what_is_not_claimed(world: QueueWorld, clock: ManualClock) -> Non
     assert (await claim_one(world.queue(cipher=other_cipher))).endpoint_id == other_key
 
 
+async def test_older_generation_is_never_claimed(world: QueueWorld) -> None:
+    """Whether the endpoint is disabled or already active again."""
+    customer_id = await world.customer()
+    endpoint_id = await world.endpoint(customer_id)
+    old = await world.deliveries(endpoint_id, 3)
+    before = [await world.rows(delivery_id) for delivery_id in old]
+    queue = world.queue()
+    for status in ("disabled", "active"):
+        async with world.sessions.begin() as session:
+            await session.execute(update(Endpoint).values(status=status, generation=1))
+        assert await queue.claim(10) is None
+    # What was created since is delivered, although older deliveries are still waiting.
+    (new,) = await world.deliveries(endpoint_id)
+    assert [item.claim.delivery_id for item in await queue.claim(10) or []] == [new]
+    assert [await world.rows(delivery_id) for delivery_id in old] == before
+
+
 SHORT = 1.0  # a claim that waits for a lock takes the whole database timeout of 5 seconds
 
 
@@ -214,10 +232,11 @@ async def test_claiming_does_not_block_new_events(own_database: DatabaseSettings
 @pytest.mark.parametrize(
     ("statement", "index"),
     [
-        (sql.LOCK_NEXT_CUSTOMER, "ix_deliveries_endpoint_id_next_attempt_at_pending"),
-        (sql.LOCK_NEXT_ENDPOINT, "ix_deliveries_endpoint_id_next_attempt_at_pending"),
-        (sql.CLAIM_DUE, "ix_deliveries_endpoint_id_next_attempt_at_pending"),
-        (sql.RECLAIM_EXPIRED, "ix_deliveries_lease_expires_at_in_flight"),
+        (sql.LOCK_NEXT_CUSTOMER, "ix_deliveries_endpoint_id_generation_next_attempt_at_pending"),
+        (sql.LOCK_NEXT_ENDPOINT, "ix_deliveries_endpoint_id_generation_next_attempt_at_pending"),
+        (sql.CLAIM_DUE, "ix_deliveries_endpoint_id_generation_next_attempt_at_pending"),
+        (sql.LOCK_EXPIRED, "ix_deliveries_lease_expires_at_in_flight"),
+        (sql.STOP_STALE, "ix_deliveries_endpoint_id_generation_next_attempt_at_pending"),
     ],
 )
 async def test_queries_can_always_use_the_partial_indexes(
@@ -226,9 +245,9 @@ async def test_queries_can_always_use_the_partial_indexes(
     """Also with a generic plan, which Postgres may choose once a statement is prepared."""
     names = sorted(statement.compile().params)
     types = {
-        **dict.fromkeys(("now", "lease_expires_at", "retry_at"), "timestamptz"),
+        **dict.fromkeys(("now", "lease_expires_at"), "timestamptz"),
         **dict.fromkeys(("customer_id", "endpoint_id", "worker_id"), "uuid"),
-        **dict.fromkeys(("limit", "max_attempts"), "bigint"),
+        **dict.fromkeys(("limit", "generation"), "bigint"),
         "key_id": "text",
     }
     query = statement.text
@@ -248,3 +267,85 @@ async def test_queries_can_always_use_the_partial_indexes(
         await connection.exec_driver_sql("DEALLOCATE q")
     assert index in plan
     assert "Seq Scan on deliveries" not in plan
+
+
+@pytest.mark.parametrize("endpoints", [2, 30])
+async def test_searches_read_the_index_and_not_the_backlog(
+    world: QueueWorld, endpoints: int
+) -> None:
+    """With real statistics and every plan allowed, unlike above.
+
+    One endpoint has a large backlog, and a disable stops it. The searches look at every endpoint.
+    Reading the whole backlog for that would get slower and slower, up to the database timeout. How
+    many endpoints there are matters, because Postgres prefers another plan for a few than for many.
+    """
+    customer_id = await world.customer()
+    backlog, *others = [await world.endpoint(customer_id) for _ in range(endpoints)]
+    await world.deliveries(others[0], 5)
+    now, count = world.clock.now(), 20_000
+    async with world.sessions.begin() as session:
+        await session.execute(
+            text(
+                "INSERT INTO events (id, customer_id, idempotency_key, payload, payload_sha256,"
+                " created_at) SELECT gen_random_uuid(), :customer_id, 'k' || i, '{}',"
+                " decode(repeat('00', 32), 'hex'), now() FROM generate_series(1, :count) i"
+            ),
+            {"customer_id": customer_id, "count": count},
+        )
+        await session.execute(
+            text(
+                "INSERT INTO deliveries (id, customer_id, event_id, endpoint_id, status,"
+                " next_attempt_at, created_at) SELECT gen_random_uuid(), customer_id, id,"
+                " :endpoint_id, 'pending', '2026-01-01Z', now() FROM events"
+                " WHERE idempotency_key LIKE 'k%'"
+            ),
+            {"endpoint_id": backlog},
+        )
+        await session.execute(update(Endpoint).values(generation=1))
+        await session.execute(
+            text("UPDATE deliveries SET endpoint_generation = 1 WHERE endpoint_id <> :id"),
+            {"id": backlog},
+        )
+        await session.execute(text("ANALYZE"))
+
+    key_id = world.cipher.key_id
+    # First with the backlog still current, which is how a busy endpoint looks. Then stopped.
+    for generation in (1, 0):
+        async with world.sessions.begin() as session:
+            await session.execute(
+                text("UPDATE deliveries SET endpoint_generation = :g WHERE endpoint_id = :id"),
+                {"g": generation, "id": backlog},
+            )
+            await session.execute(text("ANALYZE"))
+        claim: dict[str, object] = {"now": now, "key_id": key_id}
+        assert await rows_read(world, sql.LOCK_NEXT_CUSTOMER, **claim) < 1000
+        claim["customer_id"] = customer_id
+        assert await rows_read(world, sql.LOCK_NEXT_ENDPOINT, **claim) < 1000
+        other = {"now": now, "key_id": "other"}
+        assert await rows_read(world, sql.COUNT_ENDPOINTS_WITH_OTHER_KEY, **other) < 1000
+    # The update may read a small table once, to find the rows of its batch.
+    assert await rows_read(world, sql.STOP_STALE, now=now, limit=500) < 1.1 * count
+    # Almost every sweep finds nothing, and then has looked at every endpoint.
+    async with world.sessions.begin() as session:
+        await session.execute(text("UPDATE deliveries SET endpoint_generation = 1"))
+        await session.execute(text("ANALYZE"))
+    assert await rows_read(world, sql.STOP_STALE, now=now, limit=500) < 1000
+
+
+async def rows_read(world: QueueWorld, statement: TextClause, **parameters: object) -> float:
+    """How many rows of deliveries a statement looks at. It is rolled back."""
+
+    def count(plan: dict[str, Any]) -> float:  # Any, because this is JSON
+        own = 0.0
+        if plan.get("Relation Name") == "deliveries" and "Scan" in plan["Node Type"]:
+            seen = plan["Actual Rows"] + plan.get("Rows Removed by Filter", 0)
+            own = seen * plan["Actual Loops"]
+        return own + sum(count(child) for child in plan.get("Plans", []))
+
+    explain = text(f"EXPLAIN (ANALYZE, FORMAT JSON) {statement.text}").bindparams(
+        *statement._bindparams.values()
+    )
+    async with world.sessions() as session:
+        plan = (await session.scalars(explain, parameters)).one()
+        await session.rollback()
+    return count(plan[0]["Plan"])

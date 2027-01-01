@@ -17,6 +17,8 @@ ENCRYPTION_KEY_BYTES = 32
 # For closing the database connections of a worker.
 CLOSE_SECONDS = 2.0
 
+DAY_SECONDS = 86_400
+
 type Seconds = Annotated[float, Field(gt=0, le=60)]
 type Port = Annotated[int, Field(ge=1, le=65535)]
 
@@ -85,6 +87,15 @@ class ApiSettings(ServiceSettings):
     body_timeout_seconds: Seconds = 10.0
     readiness_timeout_seconds: Seconds = 2.0
     shutdown_timeout_seconds: Seconds = 5.0
+    # Deliveries in one transaction, and in one call, of a bulk replay.
+    replay_batch_size: Annotated[int, Field(ge=1, le=1000)] = 500
+    replay_call_limit: Annotated[int, Field(ge=1, le=100_000)] = 10_000
+
+    @model_validator(mode="after")
+    def _check_replay(self) -> Self:
+        if self.replay_batch_size > self.replay_call_limit:
+            raise ValueError("REPLAY_BATCH_SIZE must not be more than REPLAY_CALL_LIMIT")
+        return self
 
 
 class WorkerSettings(ServiceSettings):
@@ -106,9 +117,14 @@ class WorkerSettings(ServiceSettings):
     claim_batch_size: Annotated[int, Field(ge=1, le=100)] = 10
     poll_interval_seconds: Seconds = 0.5
     sweep_interval_seconds: Seconds = 5.0
-    # Until step 4, only attempts that crashed are repeated.
+    # For failed and for crashed attempts. See PLAN.md section 7.9.
     max_attempts: Annotated[int, Field(ge=1, le=100)] = 10
-    crash_retry_delay_seconds: Annotated[float, Field(ge=0, le=3600)] = 10.0
+    backoff_base_seconds: Annotated[float, Field(gt=0, le=3600)] = 10.0
+    backoff_factor: Annotated[float, Field(ge=1, le=10)] = 4.0
+    backoff_max_seconds: Annotated[float, Field(gt=0, le=7 * DAY_SECONDS)] = 72_000.0
+    # The largest random part that is added, as a share of the backoff.
+    backoff_jitter: Annotated[float, Field(ge=0, le=1)] = 0.2
+    retry_after_limit_seconds: Annotated[float, Field(gt=0, le=14 * DAY_SECONDS)] = 86_400.0
 
     @field_validator("receiver_ca_file")
     @classmethod
@@ -141,6 +157,19 @@ class WorkerSettings(ServiceSettings):
         if self.connect_timeout_seconds > self.request_timeout_seconds:
             raise ValueError(
                 "CONNECT_TIMEOUT_SECONDS must not be longer than REQUEST_TIMEOUT_SECONDS"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_backoff(self) -> Self:
+        if self.backoff_base_seconds > self.backoff_max_seconds:
+            raise ValueError("BACKOFF_BASE_SECONDS must not be more than BACKOFF_MAX_SECONDS")
+        longest = self.backoff_max_seconds * (1 + self.backoff_jitter)
+        # Equal is fine, as with the defaults, so allow for the rounding of floats.
+        if self.retry_after_limit_seconds < longest - 0.001:
+            raise ValueError(
+                "RETRY_AFTER_LIMIT_SECONDS must be at least BACKOFF_MAX_SECONDS with the full"
+                " BACKOFF_JITTER added"
             )
         return self
 

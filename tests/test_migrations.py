@@ -7,14 +7,14 @@ import pytest
 from alembic import command
 from alembic.util import CommandError
 from conftest import TestCustomer, alembic_config, create_customer, temporary_database
-from queue_world import queue_world
+from queue_world import queue_world, retry_policy
 from sqlalchemy import Connection, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from webhook_relay.clock import SystemClock
 from webhook_relay.database import Database, create_engine
-from webhook_relay.models import ApiKey, Attempt, Base, Customer, Delivery, Endpoint, Event
+from webhook_relay.models import ApiKey, Attempt, Base, Customer, Delivery, Event
 from webhook_relay.services.queue import DeliveryQueue
 from webhook_relay.settings import DatabaseSettings
 
@@ -74,19 +74,16 @@ async def insert_endpoint(
     url: str = "https://example.com",
     status: str = "active",
 ) -> UUID:
+    """Only the columns of step 1, so that this works on every older schema too."""
     endpoint_id = uuid4()
     async with sessions.begin() as session:
-        session.add(
-            Endpoint(
-                id=endpoint_id,
-                customer_id=owner.id,
-                url=url,
-                status=status,
-                secret_ciphertext=b"unused",
-                secret_key_id="unused",
-                created_at=NOW,
-                updated_at=NOW,
-            )
+        await session.execute(
+            text(
+                "INSERT INTO endpoints (id, customer_id, url, status, secret_ciphertext,"
+                " secret_key_id, created_at, updated_at) VALUES (:id, :customer_id, :url, :status,"
+                " 'unused', 'unused', '2026-01-01Z', '2026-01-01Z')"
+            ),
+            {"id": endpoint_id, "customer_id": owner.id, "url": url, "status": status},
         )
     return endpoint_id
 
@@ -315,6 +312,7 @@ async def test_allowed_delivery_states(
         ("counters", {"fence": -1}),
         ("counters", {"attempts_total": 1, "attempts_in_budget": 2}),
         ("counters", {"attempts_total": 1, "attempts_in_budget": -1}),
+        ("endpoint_generation", {"endpoint_generation": -1}),
     ],
 )
 async def test_refused_delivery_states(
@@ -365,12 +363,18 @@ async def test_attempt_constraints(
             session.add(Attempt(id=uuid4(), **{**valid, **refused}))
 
 
-async def test_queue_indexes_are_partial(sessions: async_sessionmaker[AsyncSession]) -> None:
+async def test_delivery_indexes_are_partial(sessions: async_sessionmaker[AsyncSession]) -> None:
     query = "SELECT indexdef FROM pg_indexes WHERE tablename = 'deliveries'"
     async with sessions() as session:
         definitions = "\n".join(await session.scalars(text(query)))
-    assert "(endpoint_id, next_attempt_at) WHERE (status = 'pending'::text)" in definitions
-    assert "(lease_expires_at) WHERE (status = 'in_flight'::text)" in definitions
+    for columns, status in (
+        ("endpoint_id, endpoint_generation, next_attempt_at", "pending"),
+        ("lease_expires_at", "in_flight"),
+        ("customer_id, completed_at, id", "failed"),
+        ("endpoint_id, completed_at, id", "failed"),
+    ):
+        assert f"({columns}) WHERE (status = '{status}'::text)" in definitions
+    assert "(endpoint_id, next_attempt_at)" not in definitions
 
 
 async def rows(settings: DatabaseSettings, query: str) -> list[tuple[object, ...]]:
@@ -434,8 +438,7 @@ def test_deliveries_of_step_2_can_be_claimed(postgres_server: DatabaseSettings) 
                 worker_id=uuid4(),
                 key_id="unused",  # what insert_endpoint stores
                 lease_seconds=45,
-                max_attempts=10,
-                crash_retry_delay_seconds=10,
+                retry_policy=retry_policy(),
             )
             claimed = await queue.claim(10)
             return [(item.claim.fence, item.claim.attempt_number) for item in claimed or []]
@@ -447,6 +450,70 @@ def test_deliveries_of_step_2_can_be_claimed(postgres_server: DatabaseSettings) 
         asyncio.run(fill_step_2_tables(settings))
         command.upgrade(config, "head")
         assert asyncio.run(claim(settings)) == [(1, 1), (1, 1)]
+
+
+STEP_3_COLUMNS = {
+    "endpoints": "id, customer_id, url, status, secret_ciphertext, secret_key_id, last_claimed_at,"
+    " created_at, updated_at",
+    "deliveries": f"{STEP_2_COLUMNS}, fence, lease_owner, lease_expires_at, attempts_total,"
+    " attempts_in_budget, failure_reason, updated_at, completed_at",
+    "attempts": "*",
+}
+STEP_3_ROWS = [f"SELECT {names} FROM {name} ORDER BY id" for name, names in STEP_3_COLUMNS.items()]
+
+
+async def fill_step_3_tables(settings: DatabaseSettings) -> None:
+    """One delivery waits and one has failed. Step 1 left one endpoint disabled."""
+    await fill_step_1_tables(settings)
+    await fill_step_2_tables(settings)
+    failed = "(SELECT min(id::text)::uuid FROM deliveries)"
+    for statement in (
+        "UPDATE deliveries SET status = 'failed', next_attempt_at = NULL, completed_at = now(),"
+        " failure_reason = 'attempts_exhausted', fence = 1, attempts_total = 1,"
+        f" attempts_in_budget = 1 WHERE id = {failed}",
+        "INSERT INTO attempts (id, delivery_id, attempt_number, outcome, status_code, duration_ms,"
+        " error_type, started_at, finished_at) VALUES"
+        f" (gen_random_uuid(), {failed}, 1, 'failed', 500, 3, 'http_status', now(), now())",
+    ):
+        await change(settings, statement)
+
+
+def test_replay_migration_keeps_existing_data(postgres_server: DatabaseSettings) -> None:
+    with temporary_database(postgres_server) as settings:
+        config = alembic_config(settings)
+        command.upgrade(config, "0003")
+        asyncio.run(fill_step_3_tables(settings))
+        old_schema = asyncio.run(rows(settings, SCHEMA))
+        before = [asyncio.run(rows(settings, query)) for query in STEP_3_ROWS]
+
+        command.upgrade(config, "0004")
+        assert [asyncio.run(rows(settings, query)) for query in STEP_3_ROWS] == before
+        generations = "SELECT DISTINCT status, generation FROM endpoints ORDER BY status"
+        assert asyncio.run(rows(settings, generations)) == [("active", 0), ("disabled", 1)]
+        distinct = "SELECT DISTINCT endpoint_generation FROM deliveries"
+        assert asyncio.run(rows(settings, distinct)) == [(0,)]
+
+        # Nothing that was stopped is waiting, so the way back is open.
+        command.downgrade(config, "0003")
+        assert [asyncio.run(rows(settings, query)) for query in STEP_3_ROWS] == before
+        assert asyncio.run(rows(settings, SCHEMA)) == old_schema
+
+
+def test_replay_migration_refuses_to_send_stopped_deliveries(
+    postgres_server: DatabaseSettings,
+) -> None:
+    with temporary_database(postgres_server) as settings:
+        config = alembic_config(settings)
+        command.upgrade(config, "0004")
+        asyncio.run(fill_step_3_tables(settings))
+        # Enabled again, so the older worker would send the waiting delivery.
+        asyncio.run(change(settings, "UPDATE endpoints SET generation = 1, status = 'active'"))
+        contents = [f"SELECT t::text FROM {name} t ORDER BY id" for name in Base.metadata.tables]
+        queries = [SCHEMA, "SELECT version_num FROM alembic_version", *contents]
+        before = [asyncio.run(rows(settings, query)) for query in queries]
+        with pytest.raises(CommandError, match="1 deliveries were stopped"):
+            command.downgrade(config, "0003")
+        assert [asyncio.run(rows(settings, query)) for query in queries] == before
 
 
 @pytest.mark.parametrize(

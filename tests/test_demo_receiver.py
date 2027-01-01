@@ -22,9 +22,11 @@ SECRET = b"s" * 32
 
 
 @asynccontextmanager
-async def receiver_process(secret: str) -> AsyncIterator[tuple[asyncio.StreamReader, int]]:
+async def receiver_process(
+    secret: str, *options: str
+) -> AsyncIterator[tuple[asyncio.StreamReader, int]]:
     process = await asyncio.create_subprocess_exec(
-        *(sys.executable, "-I", str(RECEIVER), "--port", "0"),
+        *(sys.executable, "-I", str(RECEIVER), "--port", "0", *options),
         env={"RECEIVER_SECRET": secret},
         stdout=asyncio.subprocess.PIPE,
     )
@@ -83,6 +85,18 @@ async def test_demo_receiver_refuses_what_is_not_genuine() -> None:
         ):
             assert (await client.post("/", content=body, headers=headers)).status_code == status
             assert await next_line(output) == line
+
+
+async def test_demo_receiver_can_fail() -> None:
+    headers = sign(SECRET, "evt_1", SystemClock().now(), b"{}")
+    async with (
+        receiver_process(format_signing_secret(SECRET), "--status", "500") as (output, port),
+        httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client,
+    ):
+        for _ in range(2):
+            assert (await client.post("/", content=b"{}", headers=headers)).status_code == 500
+            assert await next_line(output) == "verified: evt_1, 2 bytes, answering 500"
+        assert (await client.post("/", content=b"{ }", headers=headers)).status_code == 400
 
 
 @pytest.mark.parametrize("secret", ["", "whsec_", "whsec_???", base64.b64encode(SECRET).decode()])

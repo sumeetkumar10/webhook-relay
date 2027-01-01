@@ -10,6 +10,8 @@ from starlette.requests import ClientDisconnect
 
 from webhook_relay.errors import (
     DatabaseUnavailableError,
+    DeliveryNotFailedError,
+    EndpointDisabledError,
     EndpointLimitError,
     IdempotencyKeyReusedError,
     InvalidPayloadError,
@@ -76,6 +78,14 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(EndpointLimitError)
     async def handle_endpoint_limit(_: Request, error: EndpointLimitError) -> JSONResponse:
         return error_response(409, "endpoint_limit_reached", str(error))
+
+    @app.exception_handler(EndpointDisabledError)
+    async def handle_disabled_endpoint(_: Request, error: EndpointDisabledError) -> JSONResponse:
+        return error_response(409, "endpoint_disabled", str(error))
+
+    @app.exception_handler(DeliveryNotFailedError)
+    async def handle_not_failed(_: Request, error: DeliveryNotFailedError) -> JSONResponse:
+        return error_response(409, "delivery_not_failed", str(error))
 
     @app.exception_handler(DatabaseUnavailableError)
     async def handle_unavailable(_: Request, __: DatabaseUnavailableError) -> JSONResponse:
