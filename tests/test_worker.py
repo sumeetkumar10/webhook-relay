@@ -17,7 +17,7 @@ from webhook_relay.crypto import SecretCipher
 from webhook_relay.errors import DatabaseUnavailableError
 from webhook_relay.ids import IdPrefix, format_id
 from webhook_relay.models import Endpoint
-from webhook_relay.services.delivery_worker import DeliveryWorker
+from webhook_relay.services.delivery_worker import Backoff, DeliveryWorker
 from webhook_relay.services.queue import Swept
 from webhook_relay.settings import DatabaseSettings
 from webhook_relay.signing import sign
@@ -524,3 +524,126 @@ async def test_worker_is_idle_without_work(
     async with running_worker(slow):
         await asyncio.sleep(0.3)
     assert time.perf_counter() - started < 2
+
+
+# With a poll interval this long, a worker that sleeps instead of being woken fails the test.
+LONG_POLL = 30
+
+
+async def test_a_stored_result_wakes_the_claim_loop(
+    world: QueueWorld, own_database: DatabaseSettings
+) -> None:
+    """A fast endpoint is always at its limit, and gets its next deliveries without a pause."""
+    async with running_receiver(answer(200)) as receiver:
+        endpoint_id = await world.endpoint(await world.customer(), url_of(receiver))
+        ids = await world.deliveries(endpoint_id, 50)
+        settings = worker_settings(
+            own_database, world, receiver.port, poll_interval_seconds=LONG_POLL
+        )
+        assert settings.max_in_flight_per_endpoint == 5
+        async with running_worker(settings):
+            async with asyncio.timeout(10):
+                for delivery_id in ids:
+                    await until_status(world, delivery_id, "succeeded")
+
+
+async def test_result_that_is_stored_while_claiming(
+    world: QueueWorld, own_database: DatabaseSettings
+) -> None:
+    """The claim looked too early to see the free place, so the worker must look again."""
+    gate = Gate()
+
+    def finish_during_the_second_claim(worker: DeliveryWorker) -> None:
+        claim, calls = worker._queue.claim, 0
+
+        async def slow_claim(limit: int) -> object:
+            nonlocal calls
+            claimed = await claim(limit)
+            calls += 1
+            if calls == 2:
+                assert claimed is None
+                gate.opened.set()
+                await until(lambda: not worker._active)
+            return claimed
+
+        worker._queue.claim = slow_claim  # type: ignore[assignment,method-assign]
+
+    async with running_receiver(gate.respond) as receiver:
+        endpoint_id = await world.endpoint(await world.customer(), url_of(receiver))
+        ids = await world.deliveries(endpoint_id, 2)
+        settings = worker_settings(
+            own_database,
+            world,
+            receiver.port,
+            poll_interval_seconds=LONG_POLL,
+            max_in_flight_per_endpoint=1,
+        )
+        async with running_worker(settings, prepare=finish_during_the_second_claim):
+            for delivery_id in ids:
+                await until_status(world, delivery_id, "succeeded")
+
+
+async def test_a_reclaimed_lease_wakes_the_claim_loop(
+    world: QueueWorld, own_database: DatabaseSettings
+) -> None:
+    async with running_receiver(answer(200)) as receiver:
+        endpoint_id = await world.endpoint(await world.customer(), url_of(receiver))
+        _, waiting = await world.deliveries(endpoint_id, 2)
+        assert await world.queue(lease_seconds=1).claim(1)  # by a worker that then crashes
+        settings = worker_settings(
+            own_database,
+            world,
+            receiver.port,
+            poll_interval_seconds=LONG_POLL,
+            max_in_flight_per_endpoint=1,
+        )
+        async with running_worker(settings):
+            await until_status(world, waiting, "succeeded")
+
+
+async def test_a_place_freed_by_another_worker_is_found_at_the_next_poll(
+    world: QueueWorld, own_database: DatabaseSettings
+) -> None:
+    async with running_receiver(answer(200)) as receiver:
+        endpoint_id = await world.endpoint(await world.customer(), url_of(receiver))
+        _, waiting = await world.deliveries(endpoint_id, 2)
+        other = world.queue()
+        (held,) = await other.claim(1) or []
+        settings = worker_settings(own_database, world, receiver.port, max_in_flight_per_endpoint=1)
+        async with running_worker(settings):
+            await asyncio.sleep(0.3)  # several polls
+            assert (await world.delivery(waiting)).status == "pending"
+            assert await other.record(held.claim, status_code=200, error_type=None, duration_ms=1)
+            await until_status(world, waiting, "succeeded")
+
+
+async def test_results_do_not_shorten_the_wait_after_an_error(
+    world: QueueWorld, own_database: DatabaseSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Otherwise many results at once would hammer a database that is in trouble."""
+    calls = 0
+
+    def fail_after_the_first_claim(worker: DeliveryWorker) -> None:
+        claim = worker._queue.claim
+
+        async def claim_once(limit: int) -> object:
+            nonlocal calls
+            calls += 1
+            if calls > 1:
+                raise DatabaseUnavailableError("test")
+            return await claim(limit)
+
+        worker._queue.claim = claim_once  # type: ignore[assignment,method-assign]
+
+    monkeypatch.setattr(Backoff, "next", lambda _: 30.0)
+    gate = Gate()
+    async with running_receiver(gate.respond) as receiver:
+        endpoint_id = await world.endpoint(await world.customer(), url_of(receiver))
+        ids = await world.deliveries(endpoint_id, 5)
+        settings = worker_settings(own_database, world, receiver.port)
+        async with running_worker(settings, prepare=fail_after_the_first_claim):
+            await until(lambda: calls == 2)
+            gate.opened.set()
+            for delivery_id in ids:
+                await until_status(world, delivery_id, "succeeded")
+            assert calls == 2

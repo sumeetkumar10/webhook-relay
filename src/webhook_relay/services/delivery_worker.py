@@ -70,15 +70,16 @@ class DeliveryWorker:
         )
         self._active: set[asyncio.Task[None]] = set()
         self._stopping = asyncio.Event()
-        # Set when a send slot gets free, and when the worker stops.
-        self._slot_free = asyncio.Event()
+        # Set when there may be something to claim again: an attempt ended, which frees a send slot
+        # and a place within the limits, or a lease was reclaimed. Also set when the worker stops.
+        self._changed = asyncio.Event()
         self._empty_turns = 0
         self._next_key_check = 0.0
 
     def stop(self) -> None:
         """Stop claiming, give back what was not sent, and finish what was."""
         self._stopping.set()
-        self._slot_free.set()
+        self._changed.set()
 
     async def run(self) -> bool:
         """Work until stop() is called. Returns False if a loop ended without being asked to.
@@ -110,19 +111,23 @@ class DeliveryWorker:
         backoff = Backoff(0.5, 5.0)
         while not self._stopping.is_set():
             while len(self._active) >= self._options.send_slots and not self._stopping.is_set():
-                self._slot_free.clear()
-                await self._slot_free.wait()
+                self._changed.clear()
+                await self._changed.wait()
             if self._stopping.is_set():
                 return
+            # Before the claim, so that a place that gets free while it runs is not missed.
+            self._changed.clear()
             try:
                 wait_seconds = await self._claim()
-                backoff.reset()
             except DatabaseUnavailableError:
-                wait_seconds = backoff.next()  # already logged
+                await self._wait(backoff.next())  # already logged
+                continue
             except Exception:
                 logger.exception("Claiming failed")
-                wait_seconds = backoff.next()
-            await self._wait(wait_seconds)
+                await self._wait(backoff.next())
+                continue
+            backoff.reset()
+            await self._wait_for_change(wait_seconds)
 
     async def _claim(self) -> float:
         """Claim once and start sending. Returns how long to wait before the next claim."""
@@ -143,7 +148,7 @@ class DeliveryWorker:
 
     def _forget(self, task: asyncio.Task[None]) -> None:
         self._active.discard(task)
-        self._slot_free.set()
+        self._changed.set()
 
     async def _deliver(self, delivery: ClaimedDelivery) -> None:
         """Make one attempt. An error in here affects no other delivery.
@@ -236,6 +241,8 @@ class DeliveryWorker:
     async def _sweep(self) -> bool:
         """Sweep one round. Returns whether there may be more to do."""
         swept = await self._queue.sweep()
+        if swept.reclaimed:
+            self._changed.set()
         for item in swept.reclaimed:
             name = format_id(IdPrefix.DELIVERY, item.delivery_id)
             logger.warning("Delivery %s: the lease expired, now %s", name, item.status)
@@ -256,11 +263,19 @@ class DeliveryWorker:
 
     async def _wait(self, seconds: float) -> None:
         """Wait, but not after stop() was called."""
-        try:
-            async with asyncio.timeout(seconds):
-                await self._stopping.wait()
-        except TimeoutError:
-            pass
+        await _wait_for(self._stopping, seconds)
+
+    async def _wait_for_change(self, seconds: float) -> None:
+        """Wait until there may be something to claim. Limited, because others do not tell us."""
+        await _wait_for(self._changed, seconds)
+
+
+async def _wait_for(event: asyncio.Event, seconds: float) -> None:
+    try:
+        async with asyncio.timeout(seconds):
+            await event.wait()
+    except TimeoutError:
+        pass
 
 
 def _name(delivery: ClaimedDelivery) -> str:
