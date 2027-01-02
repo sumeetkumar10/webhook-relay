@@ -15,6 +15,7 @@ from webhook_relay.clock import Clock, SystemClock
 from webhook_relay.crypto import SecretCipher
 from webhook_relay.database import Database, close_engine, create_engine
 from webhook_relay.logging import configure_logging
+from webhook_relay.metrics import MetricsPortError, WorkerMetrics, start_listener
 from webhook_relay.repositories.queue import InFlightLimits
 from webhook_relay.retry import Randomness, RetryPolicy
 from webhook_relay.services.delivery_worker import DeliveryWorker, WorkerOptions
@@ -45,11 +46,18 @@ def main() -> int:
 
 
 async def _run(settings: WorkerSettings) -> bool:
+    metrics = WorkerMetrics()
+    try:
+        # It answers until the process ends, so that the last results can still be scraped.
+        start_listener(metrics.registry, settings.metrics_host, settings.metrics_port)
+    except MetricsPortError as error:
+        logger.error("%s", error)
+        return False
     engine = create_engine(settings, max_connections=DATABASE_CONNECTIONS)
     database = Database(
         async_sessionmaker(engine, expire_on_commit=False), settings.database_timeout_seconds
     )
-    worker = create_worker(settings, database)
+    worker = create_worker(settings, database, metrics=metrics)
     loop = asyncio.get_running_loop()
     for signal_number in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(signal_number, worker.stop)
@@ -70,6 +78,7 @@ def create_worker(
     database: Database,
     clock: Clock | None = None,
     randomness: Randomness = random.random,
+    metrics: WorkerMetrics | None = None,
 ) -> DeliveryWorker:
     clock = clock or SystemClock()
     cipher = SecretCipher(settings.encryption_key_bytes())
@@ -113,6 +122,7 @@ def create_worker(
             request_timeout_seconds=settings.request_timeout_seconds,
             result_timeout_seconds=settings.result_timeout_seconds,
         ),
+        metrics or WorkerMetrics(),
     )
 
 

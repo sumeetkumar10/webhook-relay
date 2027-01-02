@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import random
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
@@ -12,6 +13,7 @@ from webhook_relay.clock import Clock
 from webhook_relay.crypto import SecretCipher
 from webhook_relay.errors import DatabaseUnavailableError, SecretDecryptionError
 from webhook_relay.ids import IdPrefix, format_id
+from webhook_relay.metrics import WorkerMetrics
 from webhook_relay.models import ErrorType
 from webhook_relay.services.queue import ClaimedDelivery, DeliveryQueue
 from webhook_relay.signing import sign
@@ -59,16 +61,19 @@ class DeliveryWorker:
         client: WebhookClient,
         clock: Clock,
         options: WorkerOptions,
+        metrics: WorkerMetrics,
     ) -> None:
         self._queue = queue
         self._cipher = cipher
         self._client = client
         self._clock = clock
         self._options = options
+        self._metrics = metrics
         self._time_needed = timedelta(
             seconds=options.request_timeout_seconds + options.result_timeout_seconds
         )
         self._active: set[asyncio.Task[None]] = set()
+        metrics.watch_slots(options.send_slots, lambda: len(self._active))
         self._stopping = asyncio.Event()
         # Set when there may be something to claim again: an attempt ended, which frees a send slot
         # and a place within the limits, or a lease was reclaimed. Also set when the worker stops.
@@ -132,8 +137,15 @@ class DeliveryWorker:
     async def _claim(self) -> float:
         """Claim once and start sending. Returns how long to wait before the next claim."""
         free_slots = self._options.send_slots - len(self._active)
-        claimed = await self._queue.claim(min(free_slots, self._options.claim_batch_size))
+        started = time.perf_counter()
+        result = "error"
+        try:
+            claimed = await self._queue.claim(min(free_slots, self._options.claim_batch_size))
+            result = "nothing" if claimed is None else "claimed" if claimed else "raced"
+        finally:
+            self._metrics.claim(result, time.perf_counter() - started)
         for delivery in claimed or []:
+            self._metrics.waited(delivery.due_at, delivery.claimed_at)
             task = asyncio.create_task(self._deliver(delivery))
             self._active.add(task)
             task.add_done_callback(self._forget)
@@ -174,7 +186,8 @@ class DeliveryWorker:
         # No await between this check and the client. What the client got counts as sent.
         too_late = now + self._time_needed >= delivery.lease_expires_at
         if self._stopping.is_set() or too_late:
-            await self._store("release", lambda: self._queue.release(delivery.claim), delivery)
+            if await self._store("release", lambda: self._queue.release(delivery.claim), delivery):
+                self._metrics.released()
             return
         result = await self._client.post(delivery.url, headers, delivery.payload)
         await self._record(delivery, result)
@@ -188,7 +201,7 @@ class DeliveryWorker:
             result.status_code or "-",
             result.duration_ms,
         )
-        await self._store(
+        recorded = await self._store(
             "result",
             lambda: self._queue.record(
                 delivery.claim,
@@ -199,12 +212,21 @@ class DeliveryWorker:
             ),
             delivery,
         )
+        if recorded is None:
+            return
+        self._metrics.attempt(result.error_type or "succeeded", delivery.claimed_at, recorded.at)
+        self._metrics.outcome(recorded.outcome, recorded.failure_reason)
+        # A replay starts a new budget. The time until somebody replayed it says nothing about us.
+        was_replayed = delivery.claim.attempt_number > delivery.claim.attempt_in_budget
+        if recorded.outcome == "succeeded" and not was_replayed:
+            self._metrics.arrived(delivery.accepted_at, recorded.at)
 
-    async def _store(
-        self, what: str, write: Callable[[], Awaitable[bool]], delivery: ClaimedDelivery
-    ) -> None:
+    async def _store[T](
+        self, what: str, write: Callable[[], Awaitable[T | None]], delivery: ClaimedDelivery
+    ) -> T | None:
         """Write to Postgres, trying again for a limited time that ends before the lease does.
 
+        Returns None if nothing was written, or if nobody knows.
         Trying again is safe when the answer to a commit was lost: the second write matches nothing.
         """
         backoff = Backoff(0.1, 1.0)
@@ -220,9 +242,12 @@ class DeliveryWorker:
             logger.error(
                 "Delivery %s: gave up storing the %s, the lease will expire", _name(delivery), what
             )
-            return
+            return None
         if not written:
+            self._metrics.dropped(what)
             logger.warning("Delivery %s: dropped a late or repeated %s", _name(delivery), what)
+            return None
+        return written
 
     async def _sweep_loop(self) -> None:
         backoff = Backoff(0.5, 5.0)
@@ -244,15 +269,17 @@ class DeliveryWorker:
         if swept.reclaimed:
             self._changed.set()
         for item in swept.reclaimed:
+            self._metrics.reclaimed(failed=item.status == "failed")
             name = format_id(IdPrefix.DELIVERY, item.delivery_id)
             logger.warning("Delivery %s: the lease expired, now %s", name, item.status)
         if swept.stopped:
+            self._metrics.outcome("failed", "endpoint_disabled", len(swept.stopped))
             logger.info("Stopped %d deliveries of disabled endpoints", len(swept.stopped))
-        time = asyncio.get_running_loop().time()
-        if time < self._next_key_check:
+        now = asyncio.get_running_loop().time()
+        if now < self._next_key_check:
             return swept.more
         count = await self._queue.count_endpoints_with_other_key()
-        self._next_key_check = time + OTHER_KEY_CHECK_SECONDS
+        self._next_key_check = now + OTHER_KEY_CHECK_SECONDS
         if count:
             logger.warning(
                 "%d endpoints have waiting deliveries, but their signing secrets need another"

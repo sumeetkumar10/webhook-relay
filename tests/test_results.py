@@ -17,7 +17,7 @@ from sqlalchemy import text, update
 
 from webhook_relay.models import Delivery, ErrorType
 from webhook_relay.repositories.queue import SWEEP_BATCH, Claim
-from webhook_relay.services.queue import DeliveryQueue
+from webhook_relay.services.queue import DeliveryQueue, Recorded
 from webhook_relay.settings import DatabaseSettings
 
 
@@ -32,7 +32,7 @@ async def world(own_database: DatabaseSettings, clock: ManualClock) -> AsyncIter
         yield world
 
 
-async def record_success(queue: DeliveryQueue, claim: Claim) -> bool:
+async def record_success(queue: DeliveryQueue, claim: Claim) -> Recorded | None:
     return await queue.record(claim, status_code=200, error_type=None, duration_ms=5)
 
 
@@ -53,7 +53,7 @@ async def test_success(world: QueueWorld, clock: ManualClock) -> None:
 
 async def record_failure(
     queue: DeliveryQueue, claim: Claim, status_code: int = 500, *retry_after: bytes
-) -> bool:
+) -> Recorded | None:
     return await queue.record(
         claim,
         status_code=status_code,

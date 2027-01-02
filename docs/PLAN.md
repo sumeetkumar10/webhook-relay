@@ -907,6 +907,7 @@ with one healthy endpoint sends 8 events per second.
 *One fast endpoint.* A backlog of 200 deliveries and a receiver that answers after 5 ms, limit 5, one worker, same
 machine, 5 runs each. Waking the claim loop (section 7.6) raised this from 9.9 deliveries per second (9.3 to 10.0) to
 120 (112 to 127).
+
 ### 7.11 Database driver and encryption packages
 
 `asyncpg` is the PostgreSQL driver under SQLAlchemy, and `cryptography` provides AES-256-GCM. Both
@@ -920,6 +921,80 @@ are approved for step 1.
 - **Trade-off.** asyncpg uses prepared statements, which need care if a connection pooler such as
   PgBouncer is added later. `cryptography` contains compiled code and needs regular security
   updates.
+
+### 7.12 Metrics
+
+All names start with `webhook_relay_`. The registry also has the usual `process_*` metrics for CPU, memory and open
+files. Every possible combination of labels starts at 0, so that a first failure is visible in a rate. Only the HTTP
+request counter starts empty, because most of its combinations never happen.
+
+| Name | Type | Labels | Shown by | Question |
+|---|---|---|---|---|
+| `http_requests_total` | Counter | `method`, `route`, `status` | API | How many requests, and how many fail? |
+| `http_request_duration_seconds` | Histogram | `route` | API | How fast does the API answer? |
+| `events_accepted_total` | Counter | `result`: new, repeated | API | How many events come in, and how often is one repeated? |
+| `deliveries_created_total` | Counter | | API | How much work do these events create? |
+| `attempts_total` | Counter | `result`: succeeded, or an error type | Worker | Why do attempts fail? |
+| `delivery_outcomes_total` | Counter | `outcome`: succeeded, retry, failed; `reason`: none, or a failure reason | Worker | Do deliveries arrive, and why do they finally fail? |
+| `due_to_claimed_seconds` | Histogram | | Worker | How long does due work wait for the next poll or a free place? |
+| `claimed_to_recorded_seconds` | Histogram | `outcome`: succeeded, failed | Worker | How long does the delivery itself take? |
+| `accepted_to_succeeded_seconds` | Histogram | | Worker | How old is an event when it arrives? |
+| `claim_duration_seconds` | Histogram | `result`: claimed, raced, nothing, error | Worker | Is claiming slow? How many claims are empty, and why? |
+| `send_slots`, `send_slots_busy` | Gauge | | Worker | How many requests can be open, and how many are? |
+| `leases_reclaimed_total` | Counter | `outcome`: retry, failed | Worker | Do workers crash or freeze? |
+| `results_dropped_total` | Counter | `kind`: result, release | Worker | Do late results arrive after a takeover? |
+| `deliveries_released_total` | Counter | | Worker | How much claimed work was given back unsent? |
+| `queue_deliveries` | Gauge | `state`: due, scheduled, in_flight | Exporter | How deep is the queue, and how much is in flight? |
+| `oldest_due_age_seconds` | Gauge | | Exporter | Is the service falling behind? |
+| `queue_last_refresh_timestamp_seconds` | Gauge | | Exporter | How old are the queue values? |
+| `queue_refresh_failures_total` | Counter | | Exporter | Can the exporter read Postgres? |
+
+- **Labels** hold only values from short fixed lists. `route` is the template, such as `/v1/events/{event_id}`, and
+  unknown methods become `other`. Never an id, a URL, a host or a worker id. Prometheus adds `job` and `instance`, which
+  is the address of our own container.
+- **Empty claims** are `nothing`, when nothing can be claimed, and `raced`, when another worker was faster. Only `raced`
+  speaks for a claiming bottleneck.
+- **Claimed** is the time read just before the claim transaction, also stored as `attempts.started_at`. So the claim
+  itself counts in claimed to recorded. **Due** is the time read before the accept transaction, so the wait includes that
+  commit.
+- **Replayed deliveries** are not in `accepted_to_succeeded_seconds`. They would show how long nobody replayed them.
+- **Counted after the commit**, never before. If the answer to a commit is lost, the worker writes again, nothing matches,
+  and a stored result counts as dropped.
+
+**Histogram buckets.** Upper limits in seconds. Prometheus estimates percentiles from them, so a dashboard value is only as
+exact as its bucket is narrow. Published percentiles (section 11) never come from buckets, but from the rows in Postgres.
+
+| Name | Buckets | Why |
+|---|---|---|
+| `http_request_duration_seconds` | 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30 | A normal answer takes milliseconds. 10 s is the body timeout, and a request with a full body timeout and two database timeouts takes 20 s. |
+| `due_to_claimed_seconds` | 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 15, 60, 300, 900, 3,600, 21,600, 86,400 | 0.25, 0.5 and 0.75 are the shortest, average and longest poll wait. 1 to 15 minutes show a backlog, hours a service that was down. |
+| `claimed_to_recorded_seconds` | 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 15, 20, 30, 45 | 5 s is the connect timeout, 15 s the request timeout. 45 s is the lease, and no result counts long after it. |
+| `accepted_to_succeeded_seconds` | 0.05, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 15, 60, 300, 900, 3,600, 21,600, 86,400, 259,200, 864,000 | The same start as the wait. All 10 attempts with the longest jitter take about 66 hours, so 3 days hold them. 10 days hold receivers that ask for 24 hours after every attempt. |
+| `claim_duration_seconds` | 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10 | A claim takes a few milliseconds. 5 s is the database timeout, and a claim that hits it ends a little later. |
+
+**Values from Postgres** come from one separate process, the queue exporter. Workers and the API read nothing from
+Postgres for metrics, so no value is counted once per worker. The dashboard uses `max` and never `sum` for these values, so a
+second exporter changes nothing.
+
+- **A scrape never waits for Postgres.** The exporter reads the queue every 5 seconds and answers from memory. After a failed
+  refresh the queue values disappear, because an old number would look like a healthy queue. Failures are counted.
+- **Counting stops at 10,000.** Each search looks into the index once per active endpoint, as the claim does, so the cost
+  grows with the number of active endpoints and not with the backlog. In a check with 800,000 due deliveries and
+  500 endpoints, an exact count took 244 to 433 ms and a capped one 2 to 7 ms. Above the cap, the age of the oldest due
+  delivery shows whether the backlog grows.
+- **Due** is what could be sent now: active endpoint and current generation. It includes endpoints at their limit, and
+  endpoints that need another encryption key.
+
+**Access.** Each process shows its metrics on a second port, 9100 in Compose, and never through the public API. Compose
+publishes that port nowhere. Without `WEBHOOK_RELAY_METRICS_PORT` nothing listens. If the port is taken, the process does not
+start. Prometheus, Grafana and the exporter start only with the Compose profile `metrics`, and are reachable only from this
+machine. Grafana lets everybody look and nobody log in, so there is no password to keep.
+
+- **Alternatives.** The state of the queue from every worker: each scrape pays several times, and sums are wrong. The estimate
+  in `pg_class`: free, but as old as the last autovacuum. A counter table: one more write per delivery. A route of the
+  public API behind a key: one mistake away from being public.
+- **Trade-off.** One more process, and values that are up to 5 seconds old, or about 10 until an outage shows. Above 10,000
+  the exact depth is not known.
 
 ### Proposed defaults
 

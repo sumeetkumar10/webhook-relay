@@ -53,6 +53,8 @@ class ClaimedRow:
     fence: int
     attempt_number: int
     attempt_in_budget: int
+    due_at: datetime
+    created_at: datetime
     payload: bytes = field(repr=False)
 
 
@@ -180,7 +182,8 @@ CLAIM_DUE = _sql("""
         updated_at = :now
     FROM due, events ev
     WHERE d.id = due.id AND ev.id = d.event_id
-    RETURNING d.id, d.event_id, d.fence, d.attempts_total, d.attempts_in_budget, ev.payload
+    RETURNING d.id, d.event_id, d.fence, d.attempts_total, d.attempts_in_budget,
+        d.next_attempt_at, d.created_at, ev.payload
 """)
 
 START_ATTEMPT = _sql("""

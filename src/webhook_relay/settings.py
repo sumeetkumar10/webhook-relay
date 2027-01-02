@@ -45,15 +45,35 @@ class DatabaseSettings(BaseSettings):
     database_password: Annotated[SecretStr, Field(min_length=1)]
 
 
-class ServiceSettings(DatabaseSettings):
+class ListenerSettings(DatabaseSettings):
+    """What every process with metrics needs."""
+
+    # For one transaction. An API request has at most two: the API key check, then its own work.
+    database_timeout_seconds: Seconds = 5.0
+    # No port means no listener. Never the port of the public API. See PLAN.md section 7.12.
+    metrics_host: Annotated[str, Field(min_length=1)] = "127.0.0.1"
+    metrics_port: Port | None = None
+
+    @field_validator("metrics_port", mode="before")
+    @classmethod
+    def _empty_means_none(cls, value: object) -> object:
+        return None if value == "" else value
+
+
+class ExporterSettings(ListenerSettings):
+    """The queue exporter needs no encryption key, so it does not get one."""
+
+    metrics_port: Port = 9100
+    metrics_refresh_seconds: Seconds = 5.0
+
+
+class ServiceSettings(ListenerSettings):
     """What the API and the worker both need. They must agree on these."""
 
     encryption_key: SecretStr
     # Both lists are comma-separated in the environment.
     allowed_endpoint_ports: Annotated[frozenset[Port], NoDecode] = frozenset({443})
     receiver_allowlist: Annotated[frozenset[Receiver], NoDecode] = frozenset()
-    # For one transaction. An API request has at most two: the API key check, then its own work.
-    database_timeout_seconds: Seconds = 5.0
 
     @field_validator("encryption_key")
     @classmethod

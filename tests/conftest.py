@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import secrets
+import sys
 from collections.abc import AsyncIterator, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
@@ -36,6 +37,13 @@ from webhook_relay.settings import (
 
 PROJECT_ROOT = Path(__file__).parent.parent
 UNAVAILABLE: tuple[type[Exception], ...] = (ConfigurationError, *DATABASE_ERRORS)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def no_gevent() -> Iterator[None]:
+    """Importing Locust replaces the sockets of the whole process. No test may do that."""
+    yield
+    assert not {"locust", "gevent"} & set(sys.modules)
 
 
 class CiSettings(BaseSettings):

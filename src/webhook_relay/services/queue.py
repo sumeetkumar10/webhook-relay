@@ -32,6 +32,19 @@ class ClaimedDelivery:
     secret: EncryptedSecret = field(repr=False)
     payload: bytes = field(repr=False)
     lease_expires_at: datetime
+    # For the metrics. An event is accepted when its deliveries are created.
+    accepted_at: datetime
+    due_at: datetime
+    claimed_at: datetime
+
+
+@dataclass(frozen=True)
+class Recorded:
+    """What a stored result meant for the delivery: succeeded, retry or failed."""
+
+    outcome: str
+    failure_reason: str | None
+    at: datetime
 
 
 @dataclass(frozen=True)
@@ -109,6 +122,9 @@ class DeliveryQueue:
                     secret=secret,
                     payload=row.payload,
                     lease_expires_at=lease_expires_at,
+                    accepted_at=row.created_at,
+                    due_at=row.due_at,
+                    claimed_at=now,
                 )
                 for row in claimed
             ]
@@ -131,10 +147,10 @@ class DeliveryQueue:
         error_type: ErrorType | None,
         duration_ms: int,
         retry_after: Sequence[bytes] = (),
-    ) -> bool:
+    ) -> Recorded | None:
         """Store a result. After a failure, the delivery is due again later or has failed.
 
-        Returns False if the delivery was taken over, or if this result is already stored.
+        Returns None if the delivery was taken over, or if this result is already stored.
         """
         now = self._clock.now()
         failure_reason = None
@@ -150,7 +166,7 @@ class DeliveryQueue:
                 failure_reason = "attempts_exhausted"
             else:
                 retry_at = now + delay
-        return await self._database.transaction(
+        written = await self._database.transaction(
             lambda session: queue.finish(
                 session,
                 claim,
@@ -162,6 +178,11 @@ class DeliveryQueue:
                 now=now,
             )
         )
+        if not written:
+            return None
+        if error_type is None:
+            return Recorded("succeeded", None, now)
+        return Recorded("retry" if retry_at else "failed", failure_reason, now)
 
     async def release(self, claim: Claim) -> bool:
         """Give back a delivery that was not handed to the HTTP client. Nothing is counted."""

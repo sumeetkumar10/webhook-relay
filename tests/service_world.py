@@ -14,7 +14,7 @@ from webhook_relay.api.app import create_app
 from webhook_relay.ids import IdPrefix, format_id, parse_id
 from webhook_relay.models import Delivery, Endpoint, ErrorType
 from webhook_relay.repositories.queue import Claim
-from webhook_relay.services.queue import DeliveryQueue
+from webhook_relay.services.queue import DeliveryQueue, Recorded
 from webhook_relay.settings import DatabaseSettings
 
 
@@ -128,7 +128,7 @@ async def running_service(database: DatabaseSettings, **settings: object) -> Asy
         yield Service(world, client, await create_customer(world.sessions), clock)
 
 
-async def fail(queue: DeliveryQueue, claim: Claim) -> bool:
+async def fail(queue: DeliveryQueue, claim: Claim) -> Recorded | None:
     return await queue.record(
         claim, status_code=500, error_type=ErrorType.HTTP_STATUS, duration_ms=1
     )
