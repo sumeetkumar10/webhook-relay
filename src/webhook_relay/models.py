@@ -170,6 +170,13 @@ class Delivery(Base):
             "lease_expires_at",
             postgresql_where=text("status = 'in_flight'"),
         ),
+        # For counting: the customer alone, or the customer and the endpoint.
+        Index(
+            "ix_deliveries_customer_id_endpoint_id_in_flight",
+            "customer_id",
+            "endpoint_id",
+            postgresql_where=text("status = 'in_flight'"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True)

@@ -7,7 +7,7 @@ import pytest
 from alembic import command
 from alembic.util import CommandError
 from conftest import TestCustomer, alembic_config, create_customer, temporary_database
-from queue_world import queue_world, retry_policy
+from queue_world import NO_LIMITS, queue_world, retry_policy
 from sqlalchemy import Connection, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -370,6 +370,7 @@ async def test_delivery_indexes_are_partial(sessions: async_sessionmaker[AsyncSe
     for columns, status in (
         ("endpoint_id, endpoint_generation, next_attempt_at", "pending"),
         ("lease_expires_at", "in_flight"),
+        ("customer_id, endpoint_id", "in_flight"),
         ("customer_id, completed_at, id", "failed"),
         ("endpoint_id, completed_at, id", "failed"),
     ):
@@ -439,6 +440,7 @@ def test_deliveries_of_step_2_can_be_claimed(postgres_server: DatabaseSettings) 
                 key_id="unused",  # what insert_endpoint stores
                 lease_seconds=45,
                 retry_policy=retry_policy(),
+                limits=NO_LIMITS,
             )
             claimed = await queue.claim(10)
             return [(item.claim.fence, item.claim.attempt_number) for item in claimed or []]
@@ -514,6 +516,26 @@ def test_replay_migration_refuses_to_send_stopped_deliveries(
         with pytest.raises(CommandError, match="1 deliveries were stopped"):
             command.downgrade(config, "0003")
         assert [asyncio.run(rows(settings, query)) for query in queries] == before
+
+
+def test_limits_migration_changes_no_rows(postgres_server: DatabaseSettings) -> None:
+    with temporary_database(postgres_server) as settings:
+        config = alembic_config(settings)
+        command.upgrade(config, "0004")
+        asyncio.run(fill_step_3_tables(settings))
+        indexes = "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' ORDER BY 1"
+        old_indexes = asyncio.run(rows(settings, indexes))
+        contents = [f"SELECT t::text FROM {name} t ORDER BY id" for name in Base.metadata.tables]
+        queries = [SCHEMA, *contents]
+        before = [asyncio.run(rows(settings, query)) for query in queries]
+
+        command.upgrade(config, "0005")
+        assert [asyncio.run(rows(settings, query)) for query in queries] == before
+        assert len(asyncio.run(rows(settings, indexes))) == len(old_indexes) + 1
+
+        command.downgrade(config, "0004")
+        assert [asyncio.run(rows(settings, query)) for query in queries] == before
+        assert asyncio.run(rows(settings, indexes)) == old_indexes
 
 
 @pytest.mark.parametrize(

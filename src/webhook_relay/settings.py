@@ -115,6 +115,9 @@ class WorkerSettings(ServiceSettings):
     shutdown_grace_seconds: Annotated[float, Field(gt=0, le=600)] = 30.0
     send_slots: Annotated[int, Field(ge=1, le=1000)] = 50
     claim_batch_size: Annotated[int, Field(ge=1, le=100)] = 10
+    # Across all workers, so they must all have the same values. See PLAN.md section 7.10.
+    max_in_flight_per_endpoint: Annotated[int, Field(ge=1, le=1000)] = 5
+    max_in_flight_per_customer: Annotated[int, Field(ge=1, le=1000)] = 20
     poll_interval_seconds: Seconds = 0.5
     sweep_interval_seconds: Seconds = 5.0
     # For failed and for crashed attempts. See PLAN.md section 7.9.
@@ -172,6 +175,18 @@ class WorkerSettings(ServiceSettings):
                 " BACKOFF_JITTER added"
             )
         return self
+
+    @model_validator(mode="after")
+    def _check_limits(self) -> Self:
+        if self.max_in_flight_per_endpoint > self.max_in_flight_per_customer:
+            raise ValueError(
+                "MAX_IN_FLIGHT_PER_ENDPOINT must not be more than MAX_IN_FLIGHT_PER_CUSTOMER"
+            )
+        return self
+
+    def one_customer_can_fill_it(self) -> bool:
+        """Not a mistake, for example with many small workers, but worth a warning."""
+        return self.max_in_flight_per_customer >= self.send_slots
 
     def shutdown_seconds(self) -> float:
         """The longest time that a clean shutdown can take."""

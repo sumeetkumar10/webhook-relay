@@ -138,3 +138,15 @@ async def test_bad_settings_end_with_a_readable_message(
         assert await worker.exit_code(10) == 1
     assert "LEASE_SECONDS must be longer than" in worker.text
     assert "Traceback" not in worker.text
+
+
+@pytest.mark.parametrize(("slots", "warned"), [(20, True), (21, False)])
+async def test_warning_when_one_customer_can_fill_the_worker(
+    world: QueueWorld, own_database: DatabaseSettings, tmp_path: Path, slots: int, warned: bool
+) -> None:
+    settings = worker_settings(own_database, world, send_slots=slots)
+    async with worker_process(settings, tmp_path) as worker:
+        await until(lambda: "Worker started" in worker.text)
+        worker.terminate()
+        assert await worker.exit_code(settings.shutdown_seconds()) == 0
+    assert ("One customer can fill all send slots" in worker.text) == warned

@@ -213,6 +213,30 @@ def test_backoff_must_fit_together(
         load_settings(WorkerSettings)
 
 
+def test_in_flight_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    set_valid(monkeypatch)
+    settings = load_settings(WorkerSettings)
+    assert settings.max_in_flight_per_endpoint == 5
+    assert settings.max_in_flight_per_customer == 20
+    assert not settings.one_customer_can_fill_it()
+
+    # Equal limits are fine. A customer that can fill the worker is allowed, but worth a warning.
+    monkeypatch.setenv("WEBHOOK_RELAY_MAX_IN_FLIGHT_PER_ENDPOINT", "20")
+    for slots, fills in (("21", False), ("20", True), ("1", True)):
+        monkeypatch.setenv("WEBHOOK_RELAY_SEND_SLOTS", slots)
+        assert load_settings(WorkerSettings).one_customer_can_fill_it() is fills
+
+    monkeypatch.setenv("WEBHOOK_RELAY_MAX_IN_FLIGHT_PER_ENDPOINT", "21")
+    with pytest.raises(ConfigurationError, match="MAX_IN_FLIGHT_PER_ENDPOINT must not be more"):
+        load_settings(WorkerSettings)
+    for name in ("MAX_IN_FLIGHT_PER_ENDPOINT", "MAX_IN_FLIGHT_PER_CUSTOMER"):
+        for bad in ("0", "-1", "1001", "1.5"):
+            with monkeypatch.context() as patch:
+                patch.setenv(f"WEBHOOK_RELAY_{name}", bad)
+                with pytest.raises(ConfigurationError, match=f"{name}:"):
+                    load_settings(WorkerSettings)
+
+
 @pytest.mark.parametrize(
     ("longest", "jitter", "limit"), [("3", "0.1", "3.3"), ("7", "0.7", "11.9")]
 )

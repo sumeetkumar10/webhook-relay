@@ -13,7 +13,7 @@ from webhook_relay.clock import Clock
 from webhook_relay.crypto import SecretCipher, generate_signing_secret
 from webhook_relay.database import Database, create_engine
 from webhook_relay.models import Attempt, Customer, Delivery, Endpoint, Event
-from webhook_relay.repositories.queue import Reclaimed
+from webhook_relay.repositories.queue import InFlightLimits, Reclaimed
 from webhook_relay.retry import Randomness, RetryPolicy
 from webhook_relay.services.queue import ClaimedDelivery, DeliveryQueue
 from webhook_relay.settings import DatabaseSettings
@@ -22,6 +22,8 @@ START = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 LEASE_SECONDS = 45.0
 # After the first attempt, with the policy below.
 RETRY_DELAY_SECONDS = 10.0
+# For tests about something else. They never get this far.
+NO_LIMITS = InFlightLimits(endpoint=1000, customer=1000)
 
 
 class ManualClock:
@@ -68,6 +70,7 @@ class QueueWorld:
         policy: RetryPolicy | None = None,
         cipher: SecretCipher | None = None,
         lease_seconds: float = LEASE_SECONDS,
+        limits: InFlightLimits = NO_LIMITS,
     ) -> DeliveryQueue:
         """The queue as one worker sees it."""
         return DeliveryQueue(
@@ -77,6 +80,7 @@ class QueueWorld:
             key_id=(cipher or self.cipher).key_id,
             lease_seconds=lease_seconds,
             retry_policy=policy or retry_policy(),
+            limits=limits,
         )
 
     async def customer(self) -> UUID:

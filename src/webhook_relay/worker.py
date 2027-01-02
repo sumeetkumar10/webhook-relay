@@ -15,6 +15,7 @@ from webhook_relay.clock import Clock, SystemClock
 from webhook_relay.crypto import SecretCipher
 from webhook_relay.database import Database, close_engine, create_engine
 from webhook_relay.logging import configure_logging
+from webhook_relay.repositories.queue import InFlightLimits
 from webhook_relay.retry import Randomness, RetryPolicy
 from webhook_relay.services.delivery_worker import DeliveryWorker, WorkerOptions
 from webhook_relay.services.queue import DeliveryQueue
@@ -52,6 +53,11 @@ async def _run(settings: WorkerSettings) -> bool:
     loop = asyncio.get_running_loop()
     for signal_number in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(signal_number, worker.stop)
+    if settings.one_customer_can_fill_it():
+        logger.warning(
+            "One customer can fill all send slots of this worker, because"
+            " MAX_IN_FLIGHT_PER_CUSTOMER is not less than SEND_SLOTS"
+        )
     logger.info("Worker started")
     healthy = await worker.run()
     await close_engine(engine, CLOSE_SECONDS)
@@ -82,6 +88,10 @@ def create_worker(
                 jitter=settings.backoff_jitter,
                 retry_after_limit_seconds=settings.retry_after_limit_seconds,
                 random=randomness,
+            ),
+            limits=InFlightLimits(
+                endpoint=settings.max_in_flight_per_endpoint,
+                customer=settings.max_in_flight_per_customer,
             ),
         ),
         cipher,

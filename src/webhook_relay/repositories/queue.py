@@ -6,6 +6,10 @@ parameter: with a parameter, Postgres may choose a plan that cannot use the part
 A delivery can be claimed only while its endpoint is active and both have the same generation. See
 PLAN.md section 7.9.
 
+Everything that is in flight counts towards the limits, whatever its generation, lease or worker.
+Only a claim raises these counts, and a claim locks the customer first. So a count that runs after
+the locks can be too high for a moment, but never too low. See PLAN.md section 7.10.
+
 These are the only queries that are not limited to one customer. Locks are taken in the order
 customer, endpoint, delivery.
 """
@@ -23,6 +27,14 @@ from sqlalchemy.types import TypeEngine
 
 SWEEP_BATCH = 100
 STOP_BATCH = 500
+
+
+@dataclass(frozen=True)
+class InFlightLimits:
+    """How many deliveries may be in flight at once, for each endpoint and for each customer."""
+
+    endpoint: int
+    customer: int
 
 
 @dataclass(frozen=True)
@@ -78,6 +90,8 @@ def _sql(statement: str) -> TextClause:
         "retry_at": DateTime(timezone=True),
         "fence": BigInteger(),
         "generation": BigInteger(),
+        "endpoint_limit": BigInteger(),
+        "customer_limit": BigInteger(),
         "failure_reason": Text(),
         "error_type": Text(),
         "ids": ARRAY(Uuid()),
@@ -91,9 +105,16 @@ def _sql(statement: str) -> TextClause:
 # LATERAL with LIMIT makes Postgres look once into the index for each active endpoint. With a plain
 # EXISTS it reads all pending deliveries, which gets slower as the backlog grows. The ORDER BY
 # changes no result, but without it Postgres may read the whole table instead of the index.
+#
+# Customers and endpoints that look full are skipped, so that they use up no turn. Another worker
+# may claim between this look and the lock, so only the counts after the locks decide.
 LOCK_NEXT_CUSTOMER = _sql("""
     SELECT c.id FROM customers c
-    WHERE EXISTS (
+    WHERE (
+        SELECT count(*) FROM deliveries f
+        WHERE f.customer_id = c.id AND f.status = 'in_flight'
+    ) < :customer_limit
+    AND EXISTS (
         SELECT 1 FROM endpoints e
         CROSS JOIN LATERAL (
             SELECT 1 FROM deliveries d
@@ -103,6 +124,11 @@ LOCK_NEXT_CUSTOMER = _sql("""
             LIMIT 1
         ) due
         WHERE e.customer_id = c.id AND e.status = 'active' AND e.secret_key_id = :key_id
+            AND (
+                SELECT count(*) FROM deliveries f
+                WHERE f.customer_id = e.customer_id AND f.endpoint_id = e.id
+                    AND f.status = 'in_flight'
+            ) < :endpoint_limit
     )
     ORDER BY c.last_claimed_at ASC NULLS FIRST, c.id ASC
     LIMIT 1
@@ -119,9 +145,23 @@ LOCK_NEXT_ENDPOINT = _sql("""
         LIMIT 1
     ) due
     WHERE e.customer_id = :customer_id AND e.status = 'active' AND e.secret_key_id = :key_id
+        AND (
+            SELECT count(*) FROM deliveries f
+            WHERE f.customer_id = e.customer_id AND f.endpoint_id = e.id AND f.status = 'in_flight'
+        ) < :endpoint_limit
     ORDER BY e.last_claimed_at ASC NULLS FIRST, e.id ASC
     LIMIT 1
     FOR NO KEY UPDATE OF e SKIP LOCKED
+""")
+
+COUNT_ENDPOINT_IN_FLIGHT = _sql("""
+    SELECT count(*) FROM deliveries
+    WHERE customer_id = :customer_id AND endpoint_id = :endpoint_id AND status = 'in_flight'
+""")
+
+COUNT_CUSTOMER_IN_FLIGHT = _sql("""
+    SELECT count(*) FROM deliveries
+    WHERE customer_id = :customer_id AND status = 'in_flight'
 """)
 
 CLAIM_DUE = _sql("""
@@ -258,18 +298,45 @@ COUNT_ENDPOINTS_WITH_OTHER_KEY = _sql("""
 """)
 
 
-async def lock_next_customer(session: AsyncSession, key_id: str, now: datetime) -> UUID | None:
-    """Lock the customer whose turn it is, skipping those that another worker has locked."""
-    found: UUID | None = await session.scalar(LOCK_NEXT_CUSTOMER, {"key_id": key_id, "now": now})
+async def lock_next_customer(
+    session: AsyncSession, key_id: str, limits: InFlightLimits, now: datetime
+) -> UUID | None:
+    """Lock the customer whose turn it is, skipping full ones and those that are locked."""
+    parameters = {
+        "key_id": key_id,
+        "endpoint_limit": limits.endpoint,
+        "customer_limit": limits.customer,
+        "now": now,
+    }
+    found: UUID | None = await session.scalar(LOCK_NEXT_CUSTOMER, parameters)
     return found
 
 
 async def lock_next_endpoint(
-    session: AsyncSession, customer_id: UUID, key_id: str, now: datetime
+    session: AsyncSession, customer_id: UUID, key_id: str, limits: InFlightLimits, now: datetime
 ) -> LockedEndpoint | None:
-    parameters = {"customer_id": customer_id, "key_id": key_id, "now": now}
+    parameters = {
+        "customer_id": customer_id,
+        "key_id": key_id,
+        "endpoint_limit": limits.endpoint,
+        "now": now,
+    }
     row = (await session.execute(LOCK_NEXT_ENDPOINT, parameters)).one_or_none()
     return LockedEndpoint(*row) if row else None
+
+
+async def count_endpoint_in_flight(
+    session: AsyncSession, customer_id: UUID, endpoint_id: UUID
+) -> int:
+    parameters = {"customer_id": customer_id, "endpoint_id": endpoint_id}
+    count: int = (await session.scalars(COUNT_ENDPOINT_IN_FLIGHT, parameters)).one()
+    return count
+
+
+async def count_customer_in_flight(session: AsyncSession, customer_id: UUID) -> int:
+    parameters = {"customer_id": customer_id}
+    count: int = (await session.scalars(COUNT_CUSTOMER_IN_FLIGHT, parameters)).one()
+    return count
 
 
 async def claim_due(

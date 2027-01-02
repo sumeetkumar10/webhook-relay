@@ -140,6 +140,9 @@ async def test_no_connection_is_held_while_sending(
             result_timeout_seconds=5,
             lease_seconds=30,
             sweep_interval_seconds=60,
+            # The send slots are the limit here.
+            max_in_flight_per_endpoint=100,
+            max_in_flight_per_customer=100,
         )
         async with running_worker(settings) as running:
             await until(lambda: len(receiver.requests) == 50)
@@ -457,7 +460,9 @@ async def test_stop_finishes_what_was_sent_and_releases_the_rest(
     async with running_receiver(gate.respond) as receiver:
         endpoint_id = await world.endpoint(await world.customer(), url_of(receiver))
         ids = await world.deliveries(endpoint_id, 9)
-        settings = worker_settings(own_database, world, receiver.port, claim_batch_size=3)
+        settings = worker_settings(
+            own_database, world, receiver.port, claim_batch_size=3, max_in_flight_per_endpoint=6
+        )
         async with running_worker(settings, prepare=stop_during_the_second_claim) as running:
             await until(running.worker._stopping.is_set)
             await asyncio.sleep(0.2)
