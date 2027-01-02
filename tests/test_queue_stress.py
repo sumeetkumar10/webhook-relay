@@ -1,7 +1,8 @@
 """Workers, disables, enables, replays and new events at random, all at once, on the same tables.
 
 A trigger that exists only here writes down every change of a delivery. So the test sees not only
-that the tables add up at the end, but also that every single step was allowed.
+that the tables add up at the end, but also that every single step was allowed. A second one counts
+what is in flight after every claim.
 """
 
 import asyncio
@@ -18,7 +19,7 @@ from webhook_relay.clock import SystemClock
 from webhook_relay.database import Database
 from webhook_relay.errors import DeliveryNotFailedError, EndpointDisabledError
 from webhook_relay.models import Attempt, Delivery, ErrorType
-from webhook_relay.repositories.queue import Claim
+from webhook_relay.repositories.queue import Claim, InFlightLimits
 from webhook_relay.services.endpoints import EndpointService
 from webhook_relay.services.events import EventService
 from webhook_relay.services.queue import DeliveryQueue
@@ -30,7 +31,9 @@ SEED = 20261230
 WORKERS = 5
 LEASE_SECONDS = 0.15
 MAX_ATTEMPTS = 3
-CUSTOMERS, ENDPOINTS, BACKLOG = 3, 2, 30
+CUSTOMERS, ENDPOINTS, BACKLOG = 3, 3, 20
+# Three endpoints together could exceed the limit of their customer, so both limits are reached.
+LIMITS = InFlightLimits(endpoint=3, customer=5)
 # The random phase goes on until this many events were accepted and everything below has happened
 # this often. A fixed number of rounds would depend on the speed of the machine.
 EVENTS, OFTEN = 60, 5
@@ -60,6 +63,29 @@ END $$
 """,
     "CREATE TRIGGER note_change AFTER UPDATE ON deliveries FOR EACH ROW"
     " EXECUTE FUNCTION note_change()",
+)
+
+# Two open transactions do not see each other's claims. The lock makes the second one wait until the
+# first has committed, so that no overlap goes unnoticed if the claim itself forgets to lock.
+LIMIT_LOG = (
+    "CREATE TABLE claims (by_endpoint int, by_customer int)",
+    """
+CREATE FUNCTION count_in_flight() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE claimed record;
+BEGIN
+    FOR claimed IN
+        SELECT DISTINCT customer_id, endpoint_id FROM changed WHERE status = 'in_flight'
+    LOOP
+        PERFORM pg_advisory_xact_lock(hashtextextended(claimed.customer_id::text, 0));
+        INSERT INTO claims
+        SELECT count(*) FILTER (WHERE endpoint_id = claimed.endpoint_id), count(*)
+        FROM deliveries WHERE customer_id = claimed.customer_id AND status = 'in_flight';
+    END LOOP;
+    RETURN NULL;
+END $$
+""",
+    "CREATE TRIGGER count_in_flight AFTER UPDATE ON deliveries REFERENCING NEW TABLE AS changed"
+    " FOR EACH STATEMENT EXECUTE FUNCTION count_in_flight()",
 )
 
 
@@ -134,6 +160,7 @@ class Stress:
         return self.world.queue(
             policy=retry_policy(max_attempts=MAX_ATTEMPTS, base_seconds=0.01, factor=1),
             lease_seconds=LEASE_SECONDS,
+            limits=LIMITS,
         )
 
     async def work(self, chance: random.Random) -> None:
@@ -235,15 +262,24 @@ class Stress:
         async with self.world.sessions() as session:
             return [Change(*row) for row in await session.execute(query)]
 
+    async def read_claims(self) -> list[tuple[int, int]]:
+        """What was in flight after each claim, for its endpoint and for its customer."""
+        query = text("SELECT by_endpoint, by_customer FROM claims")
+        async with self.world.sessions() as session:
+            return [(row[0], row[1]) for row in await session.execute(query)]
+
     async def watch(self, _: random.Random) -> None:
         """End the random phase once everything has really happened."""
         while not self.enough.is_set():
             await asyncio.sleep(0.2)
             names = Counter(change.name() for change in await self.read_changes())
+            claims = await self.read_claims()
             if (
                 len(self.accepted) >= EVENTS
                 and all(names[name] >= OFTEN for name in CHANGES)
                 and all(self.told[name] >= OFTEN for name in ANSWERS)
+                and sum(by_endpoint >= LIMITS.endpoint for by_endpoint, _ in claims) >= OFTEN
+                and sum(by_customer >= LIMITS.customer for _, by_customer in claims) >= OFTEN
             ):
                 self.enough.set()
 
@@ -276,7 +312,7 @@ async def test_random_work_keeps_the_tables_consistent(own_database: DatabaseSet
                 await world.deliveries(endpoint_id, BACKLOG)
         async with world.sessions.begin() as session:
             connection = await session.connection()
-            for statement in CHANGE_LOG:
+            for statement in (*CHANGE_LOG, *LIMIT_LOG):
                 await connection.exec_driver_sql(statement)
 
         def source() -> random.Random:
@@ -306,7 +342,11 @@ async def test_random_work_keeps_the_tables_consistent(own_database: DatabaseSet
                 text("SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()")
             )
         changes = await stress.read_changes()
+        claims = await stress.read_claims()
     assert deadlocks == 0
+    # The limits held after every single claim, and both were reached.
+    assert max(by_endpoint for by_endpoint, _ in claims) == LIMITS.endpoint
+    assert max(by_customer for _, by_customer in claims) == LIMITS.customer
     names = Counter(change.name() for change in changes)
     # Whoever caused a change was told so, exactly once.
     for name in ("success", "release", "stop", "replay"):

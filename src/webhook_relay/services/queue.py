@@ -13,7 +13,7 @@ from webhook_relay.crypto import EncryptedSecret
 from webhook_relay.database import Database
 from webhook_relay.models import ErrorType
 from webhook_relay.repositories import queue
-from webhook_relay.repositories.queue import Claim, Reclaimed
+from webhook_relay.repositories.queue import Claim, InFlightLimits, LockedEndpoint, Reclaimed
 from webhook_relay.retry import RetryPolicy
 from webhook_relay.retry_after import parse_retry_after
 
@@ -53,6 +53,7 @@ class DeliveryQueue:
         key_id: str,
         lease_seconds: float,
         retry_policy: RetryPolicy,
+        limits: InFlightLimits,
     ) -> None:
         self._database = database
         self._clock = clock
@@ -60,29 +61,37 @@ class DeliveryQueue:
         self._key_id = key_id
         self._lease = timedelta(seconds=lease_seconds)
         self._retry_policy = retry_policy
+        self._limits = limits
 
     async def claim(self, limit: int) -> Sequence[ClaimedDelivery] | None:
         """Claim up to this many due deliveries of the endpoint whose turn it is.
 
-        Returns None if nothing is due, or everything due is locked by other workers. An empty list
-        means that another worker was faster. The turn has passed on, so it is worth trying again.
+        Returns None if nothing can be claimed: nothing is due, or everything due is at its limit or
+        locked by other workers. An empty list means that another worker was faster. The turn has
+        passed on, so it is worth trying again.
         """
         # Read before the transaction starts. If it is slow, the lease gets shorter, never longer.
         now = self._clock.now()
         lease_expires_at = now + self._lease
 
         async def work(session: AsyncSession) -> Sequence[ClaimedDelivery] | None:
-            customer_id = await queue.lock_next_customer(session, self._key_id, now)
+            customer_id = await queue.lock_next_customer(session, self._key_id, self._limits, now)
             if customer_id is None:
                 return None
             # Each step is a separate statement, so that it sees what was committed before the lock.
-            endpoint = await queue.lock_next_endpoint(session, customer_id, self._key_id, now)
-            claimed = []
+            endpoint = await queue.lock_next_endpoint(
+                session, customer_id, self._key_id, self._limits, now
+            )
+            free = 0
             if endpoint is not None:
+                free = min(limit, await self._free_places(session, customer_id, endpoint))
+            claimed = []
+            # Less than zero after a limit was lowered.
+            if endpoint is not None and free > 0:
                 claimed = await queue.claim_due(
                     session,
                     endpoint,
-                    limit=limit,
+                    limit=free,
                     worker_id=self._worker_id,
                     now=now,
                     lease_expires_at=lease_expires_at,
@@ -105,6 +114,14 @@ class DeliveryQueue:
             ]
 
         return await self._database.transaction(work)
+
+    async def _free_places(
+        self, session: AsyncSession, customer_id: UUID, endpoint: LockedEndpoint
+    ) -> int:
+        """How much more may be in flight. Only right while the customer is locked."""
+        by_endpoint = await queue.count_endpoint_in_flight(session, customer_id, endpoint.id)
+        by_customer = await queue.count_customer_in_flight(session, customer_id)
+        return min(self._limits.endpoint - by_endpoint, self._limits.customer - by_customer)
 
     async def record(
         self,

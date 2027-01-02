@@ -1,6 +1,6 @@
 # webhook-relay: design and build plan
 
-**Status:** steps 1 to 4 are built. Steps 5 to 7 are not.
+**Status:** steps 1 to 5 are built. Steps 6 and 7 are not.
 
 ## Contents
 
@@ -58,7 +58,7 @@ alternatives and cost, and every performance claim comes from a repeatable test.
 | Each delivery is attempted until it succeeds, reaches a final failure or its endpoint is disabled. | Final failures stay visible and can be replayed. A delivery waits while no worker has the encryption key of its endpoint. |
 | Delivery is at least once. | Duplicates happen, for example when a worker crashes after the receiver answered. Receivers must dedupe on `webhook-id`. |
 | No ordering. | A retried event can arrive after a newer one. |
-| In-flight limits hold across all workers. | They count claims recorded in Postgres. If a worker process is frozen for longer than its lease, its old request can briefly overlap with a new one. |
+| In-flight limits hold across all workers. | They count claims recorded in Postgres, and all workers need the same limits. They limit our open requests: a receiver may go on working on one after our timeout. If a worker process is frozen for longer than its lease, its old request can briefly overlap with a new one. |
 
 ## 3. Architecture
 
@@ -123,7 +123,6 @@ constraint. Queries run at `READ COMMITTED`.
 |---|---|
 | `id` | Primary key |
 | `name` | Not null, 1 to 200 characters |
-| `max_in_flight` | Not null, `CHECK > 0`. Added in step 5. |
 | `last_claimed_at` | Null until the first claim. Used to take turns between customers. |
 | `created_at` | |
 
@@ -146,7 +145,6 @@ constraint. Queries run at `READ COMMITTED`.
 | `status` | `active` or `disabled` |
 | `generation` | `bigint`, starts at 0, goes up at every disable. Added in step 4. |
 | `secret_ciphertext`, `secret_key_id` | Encrypted signing secret, and which encryption key was used |
-| `max_in_flight` | Not null, `CHECK > 0`. Added in step 5. |
 | `last_claimed_at` | Used to take turns between a customer's endpoints |
 | `created_at`, `updated_at` | |
 
@@ -196,11 +194,10 @@ columns and `CHECK` constraints that they need.
 | `(lease_expires_at) WHERE status = 'in_flight'` | Reclaiming expired leases | 3 |
 | `(customer_id, completed_at, id) WHERE status = 'failed'` | Failed list, read backwards | 4 |
 | `(endpoint_id, completed_at, id) WHERE status = 'failed'` | Bulk replay, and the failed list of one endpoint | 4 |
-| `(endpoint_id) WHERE status = 'in_flight'` | Endpoint in-flight count | 5 |
-| `(customer_id) WHERE status = 'in_flight'` | Customer in-flight count | 5 |
+| `(customer_id, endpoint_id) WHERE status = 'in_flight'` | In-flight counts: the customer count uses the first column, the endpoint count both | 5 |
 | `(dispatch_deadline) WHERE status = 'queued'` | Reclaiming expired dispatches | 7 |
 
-Step 7 rebuilds the two in-flight count indexes so that they also cover `queued`.
+Step 7 rebuilds the in-flight count index so that it also covers `queued`.
 
 ### attempts
 
@@ -439,7 +436,7 @@ The body is optional. Without it, every failed delivery of the endpoint is repla
   stay replayed and the rest stay `failed`. A disable ends the call with the count so far and
   `has_more: true`.
 - **In-flight limits still apply.** Replay only makes deliveries due. They are claimed like any
-  others, so a large replay cannot exceed the limits from step 5.
+  others, so a large replay cannot exceed them (section 7.10).
 
 ## 6. Delivery state machine
 
@@ -605,11 +602,13 @@ after it commits.
 **The claim transaction** handles one customer, one endpoint and a small batch:
 
 1. Among customers with due deliveries on an active endpoint, lock the one that waited longest
-   since its last turn, skipping customers locked by another worker.
-2. Among that customer's active endpoints with due deliveries, lock the one that waited longest.
-3. From step 5: count in-flight deliveries for both and work out the free capacity.
+   since its last turn, skipping customers locked by another worker. Customers and endpoints at their
+   in-flight limit are skipped too.
+2. Among that customer's active endpoints with due deliveries, lock the one that waited longest, again
+   skipping those at their limit.
+3. Count the in-flight deliveries of both, in separate statements, and work out the free places.
 4. Lock the endpoint's oldest due deliveries, up to the smallest of the batch size, the worker's
-   free send slots and (from step 5) the free capacity.
+   free send slots and the free places.
 5. Mark them claimed, create the attempt rows, update `last_claimed_at` on the customer and the
    endpoint, and commit.
 
@@ -634,8 +633,8 @@ after it commits.
 - **Fairness.** Customers take turns, and each turn takes at most one batch, so a customer with a
   huge backlog cannot push others out of the queue. The same rule applies between a customer's
   endpoints. If a turn finds nothing to claim after locking, `last_claimed_at` is still updated so
-  that the turn passes on. This shares turns, not throughput: before step 5, slow endpoints can
-  still occupy every send slot.
+  that the turn passes on. This shares turns. What keeps slow endpoints from occupying every send slot
+  are the limits of section 7.10.
 - **Order of turns.** Both searches order by `last_claimed_at ASC NULLS FIRST, id ASC`. The column is
   null until the first claim, and Postgres sorts nulls last in ascending order by default, so
   without `NULLS FIRST` a new customer or endpoint could wait forever behind busy ones. The `id` is
@@ -645,6 +644,15 @@ after it commits.
   the total request timeout and the time limit for writing the result must together be shorter than
   the lease. This is checked at startup. A worker also checks before each request that enough of the
   lease is left, and otherwise releases the delivery.
+- **Waiting for work.** A claim that finds nothing is followed by a wait of one poll interval, 0.25 to 0.75
+  seconds with the defaults. The wait ends early when one of the worker's own attempts has ended and its
+  result is stored, or when its sweeper has reclaimed a lease, because a place may be free again. Without
+  this, an endpoint at its limit got about 5 deliveries per poll interval, however fast it answered. The
+  signal is cleared before each claim, so a result that is stored during a claim leads to another one.
+  After a database error, results do not shorten the wait.
+- **Places freed by another worker.** Workers do not tell each other. The worker that frees a place wakes
+  itself, and it has a free send slot, because it has just finished a delivery. If it cannot use the place,
+  for example because it is stopping or has another encryption key, another worker finds it at its next poll.
 - **Encryption key.** A worker claims only for endpoints whose `secret_key_id` matches its own key.
   Deliveries of other endpoints stay `pending` and use no attempt. They wait until a worker with the
   right key runs, however long that takes. Workers log a warning with the number of such endpoints, at
@@ -813,26 +821,92 @@ SSRF-safe client:
 
 ### 7.10 In-flight limits in Postgres
 
-Each endpoint and each customer has a maximum number of deliveries in flight.
+An endpoint may have at most 5 deliveries in flight, and a customer at most 20, over all workers together.
 
 - **How.** The claim transaction already holds the customer and endpoint locks. It counts their
-  in-flight deliveries and takes no more than the free capacity. Only claims raise these counts,
+  in-flight deliveries and takes no more than the free places. Only claims raise these counts,
   and claims for one customer run one at a time, so several workers cannot overshoot.
-- **Two statements.** The count must run as a separate statement after the locks are held. At
+- **Two statements.** Each count runs as a separate statement after the locks are held. At
   `READ COMMITTED`, one combined statement could count from a snapshot taken before the lock.
-- **Avoiding wasted turns.** The unlocked search skips customers and endpoints that look full. This
-  is only a hint; the count under the locks decides.
+- **What counts.** Every delivery with status `in_flight`, whatever its generation, worker or encryption key.
+  An attempt of a crashed worker counts until its lease is reclaimed, up to one sweep interval after the lease
+  ends, because a late result would still be accepted.
+- **Turns.** The searches skip customers and endpoints that look full, so that they use up no turn and keep
+  their place in the order. For the limits, this look is only a hint: the counts under the locks decide. For the
+  turns it is required. If another worker fills the last place between the search and the lock, the turn
+  passes on, which costs nothing: that customer had its turn a moment ago.
+- **Two global settings.** Every customer and endpoint has the same limits. v1 has no API or command to set one
+  for a single customer, so columns for it would never be used. They can be added later, with the setting as
+  the fallback. All workers must have the same values. If they differ, the highest one counts.
 - **With Kafka.** The dispatcher enforces the limits, and `queued` counts as in flight. If workers
   enforced them, messages for a full endpoint would block a partition. It also limits how many live
   messages can wait in Kafka.
 - **Reason.** One slow endpoint can hold only its own share of the send slots.
 - **Alternatives.** Stored counters: cheaper to read, but they drift after crashes. Limits in worker
   memory: wrong with more than one worker. Redis: a second source of truth. Advisory locks: they
-  would work, but are easy to forget because no table shows them.
-- **Trade-off.** Two index counts per claim. After a crash, slots stay taken until leases expire.
-  The limits protect others only while there are more send slots than slow customers can fill
-  together, so the default customer limit is well below a worker's slots.
+  would work, but are easy to forget because no table shows them. Counting only unexpired leases: depends on
+  clocks, and the old request may still be open.
+- **Trade-off.** Two index counts per claim, and a slower search. After a crash, places stay taken until the
+  leases are reclaimed. The endpoint limit is also a speed limit: with 5 requests at a time, a receiver that
+  needs 100 ms gets at most 50 per second.
 
+**How much protection this is.** The limits protect healthy customers from a few slow ones, not from any number.
+
+| Slow customers | Needed to fill one worker with 50 send slots |
+|---|---|
+| With 4 or more slow endpoints each (20 in flight) | 3 |
+| With one slow endpoint each (5 in flight) | 10 |
+
+With several workers, multiply the slots: customers at their full limit fill 2, 3 or 4 workers once there are 5,
+8 or 10 of them. When all slots are taken, healthy deliveries wait for a free one. A request that never answers
+holds its slot for 15 seconds. Customers still take turns for the slots that come free.
+
+Inside one customer, 4 slow endpoints use up the whole customer limit. Its healthy endpoints then wait as well.
+Other customers do not.
+
+A worker warns at startup if one customer can fill all its slots. It refuses to start if the endpoint limit is
+higher than the customer limit.
+
+**Measured on 2027-01-02, comparative only.** The numbers compare three cases on one shared machine. They say
+nothing about capacity, and they are not the baseline of section 11.
+
+**Cases 1 and 2 mostly show the poll interval, not the work of delivering:** an idle worker notices a new event only
+after up to 0.75 seconds. What the limits achieve is the difference between cases 2 and 3.
+
+*One slow endpoint.* Four customers with one healthy endpoint each send 8 events per second for 20 seconds. The
+first customer has a second endpoint, the tested one. In case 1 it answers like the healthy ones, in cases 2 and 3 it
+never answers. Every case gets the same events.
+
+| Case | Healthy endpoints of | Not finished 10 s after the last event | p50 | p95 | Slots held by the tested endpoint |
+|---|---|---|---|---|---|
+| 1. No slow endpoint, limits 5 / 20 | the same customer | 0 of 160 | 327 ms (303 to 340) | 771 ms (730 to 830) | 5 |
+| | other customers | 0 of 480 | 235 ms (218 to 251) | 652 ms (647 to 705) | |
+| 2. Slow endpoint, limits 5 / 20 | the same customer | 0 of 160 | 297 ms (251 to 307) | 700 ms (691 to 750) | 5 |
+| | other customers | 0 of 480 | 282 ms (242 to 292) | 682 ms (667 to 724) | |
+| 3. Slow endpoint, no limits | the same customer | **57 of 160** (55 to 67) | 9,640 ms (9,492 to 10,558) | 27,202 ms (26,607 to 28,652) | 50 |
+| | other customers | **12 of 480** (0 to 24) | 4,157 ms (3,511 to 4,896) | 8,937 ms (8,044 to 11,469) | |
+
+*One customer with 20 slow endpoints.* It sends one event per second, so 20 deliveries per second. Another customer
+with one healthy endpoint sends 8 events per second.
+
+| Case | Not finished 10 s after the last event | p50 | p95 | Slots held by the tested endpoints |
+|---|---|---|---|---|
+| 1. No slow endpoint, limits 5 / 20 | 0 of 160 | 179 ms (152 to 198) | 602 ms (565 to 641) | 3 (3 to 4) |
+| 2. 20 slow endpoints, limits 5 / 20 | 0 of 160 | 277 ms (260 to 305) | 659 ms (638 to 687) | 20 |
+| 3. 20 slow endpoints, no limits | **77 of 160** (52 to 96) | 12,711 ms (9,821 to 20,462) | 29,894 ms (16,515 to 41,298) | 50 |
+
+- **Values:** the time from accepted to succeeded for healthy deliveries. Median of 5 runs, lowest to highest in
+  brackets where the runs differ.
+- **Unfinished deliveries** were all delivered within the next minute. The percentiles include them.
+- **Case 2 is a little slower than case 1 at the median.** A probable reason: in case 1 the tested endpoints answer, and
+  each result wakes the worker, so it looks for new events more often.
+- **Environment:** 2 cores of an AMD EPYC 7763 (GitHub Codespace), 7.8 GiB memory, Postgres 18.7, Python 3.12.16,
+  commit 714bd70. One worker with the default settings. Healthy receivers answer after 20 ms.
+- **To repeat it:** `uv run python tests/measure_isolation.py one-slow-endpoint` and `one-slow-customer`.
+
+*One fast endpoint.* A backlog of 200 deliveries and a receiver that answers after 5 ms, limit 5, one worker, same
+machine, 5 runs each. Waking the claim loop (section 7.6) raised this from 9.9 deliveries per second (9.3 to 10.0) to
+120 (112 to 127).
 ### 7.11 Database driver and encryption packages
 
 `asyncpg` is the PostgreSQL driver under SQLAlchemy, and `cryptography` provides AES-256-GCM. Both
@@ -870,10 +944,10 @@ These are starting values chosen by reasoning, not measurements. All are configu
 | `Retry-After` length (not configurable) | 64 bytes | Longer than any real value |
 | `Retry-After` limit | 24 h | Equals the longest backoff with full jitter |
 | Claim batch | 10 | Keeps the transaction short |
-| Poll interval | 0.5 s, plus or minus half | Only when nothing is due |
+| Poll interval | 0.5 s, plus or minus half | Only when nothing can be claimed |
 | Sweep interval | 5 s | Short compared with the lease |
 | Send slots per worker | 50 | More than twice the customer limit |
-| In-flight limit per endpoint / customer | 5 / 20 | Two full customers cannot fill one worker |
+| In-flight limit per endpoint / customer | 5 / 20 | Two full customers cannot fill one worker. Three can; see section 7.10. |
 | Dispatch deadline (step 7) | 60 s | Long compared with the expected wait in Kafka |
 | Response bytes read | 64 KiB | The body is not used |
 | Bulk replay, per batch / per call | 500 / 10,000 | Short transactions, and calls that end in reasonable time |
@@ -897,6 +971,8 @@ same `webhook-id` twice.
 | Worker | While sending, or before the result or the retry commits | Outcome unknown | Same as above | Yes |
 | Worker | After the result commits | Nothing is left to do | None needed | No |
 | Worker | Frozen longer than its lease | Another worker takes over; the late result fails the fence check | None needed | Yes |
+| Worker | Its send slots are all taken by slow receivers, which needs at least three customers at their limit | Healthy deliveries wait for a slot, and customers take turns | Slots come free when requests answer or time out | No |
+| Worker | Frees a place within a limit, but cannot use it itself | Nothing is claimed for a moment | Another worker finds the place at its next poll | No |
 | Worker | `SIGTERM` | Releases unsent work, finishes started requests | None needed. If Postgres is also down, the lease expires. | Only if a result could not be written |
 | Worker | One of its loops ends unexpectedly | Same as `SIGTERM`, then exits with an error | Docker Compose starts it again | Only if a result could not be written |
 | Worker | Has another encryption key than the endpoint | Delivery stays `pending`, no attempt is used, a warning is logged | A worker with the right key claims it | No |
@@ -927,8 +1003,9 @@ same `webhook-id` twice.
 | Receiver | `2xx` with an endless or slow body | Success; reading stops at the limit or deadline | None needed | No |
 | Receiver | Answers `2xx`, then loses the event itself | Success for us | Outside our control | Not applicable |
 
-A crashed worker's in-flight slots stay counted until its leases are reclaimed. This lowers
-throughput for a moment but never exceeds a limit.
+A crashed worker's deliveries count towards the limits until its leases are reclaimed: with the defaults 45
+seconds, plus at most one sweep interval of 5. If all places of an endpoint or a customer were held by that
+worker, nothing is sent for them until then. A limit is never exceeded.
 
 ## 9. Threat model summary
 
@@ -1110,7 +1187,8 @@ Postgres.
 
 **Scope**
 
-- Limits per endpoint and per customer, their indexes, and counting inside the claim
+- Limits per endpoint and per customer, their index, and counting inside the claim
+- Waking the claim loop when a place comes free
 
 **Acceptance criteria**
 
@@ -1133,6 +1211,7 @@ Postgres.
 
 - Prometheus metrics for the API and workers, one Grafana dashboard, Locust scenarios
 - The first load test with the Postgres transport
+- The waiting time until an idle worker notices a new event, reported separately (see section 11)
 
 **Acceptance criteria**
 
@@ -1142,6 +1221,7 @@ Postgres.
 - The load test runs from one documented command and records its environment
 - Section 11 holds measured baseline results for all scenarios, and says whether claiming per
   customer is a bottleneck
+- The results show how much of the delivery time is waiting for the next poll
 
 **Required tests**
 
@@ -1154,8 +1234,9 @@ Postgres.
 **Scope**
 
 - Single-node Kafka in Compose, dispatcher, Kafka worker mode, transport setting
-- `queued` status, `dispatch_deadline`, their index, and the rebuilt in-flight indexes
+- `queued` status, `dispatch_deadline`, their index, and the rebuilt in-flight index
 - Disabling an endpoint also stops `queued` deliveries
+- A fair Postgres case for the comparison: `LISTEN/NOTIFY`, or a much shorter poll interval (see section 11)
 - The same load test for both transports from the same commit, then the v1.0 release
 
 **Acceptance criteria**
@@ -1164,6 +1245,7 @@ Postgres.
 - Kafka being stopped, restarted or emptied loses no accepted event
 - Switching the transport while deliveries are `queued` loses nothing
 - Results for both transports are published, including if Kafka is slower
+- The comparison does not mostly measure the poll interval of the Postgres transport
 
 **Required tests**
 
@@ -1198,6 +1280,13 @@ and settings.
 - **In-flight limits cap throughput.** An endpoint can never have more than its limit in flight,
   however many workers run. The limits used are part of each scenario and are published with the
   results.
+- **An idle worker polls.** It notices a new event only at its next poll, after up to 0.75 seconds with the
+  defaults. In a steady load below capacity, this wait is most of the delivery time (section 7.10 shows
+  it). Kafka tells its consumers at once, but the dispatcher in front of it has to find due deliveries in
+  Postgres as well. So a plain comparison would mostly measure how often each side looks, and not the
+  transports. Two rules follow. Step 6 reports the time from due to claimed separately from the time from
+  claimed to delivered. Step 7 compares Kafka with a fair Postgres case, such as `LISTEN/NOTIFY` or a much
+  shorter poll interval, states the interval of the dispatcher, and publishes what each case costs when idle.
 
 **Scenarios**
 
@@ -1220,7 +1309,7 @@ If F is clearly faster than E, and E shows more empty claims, claiming per custo
 
 - API: accepted events per second, p50, p95 and p99 response time, errors (from Locust)
 - Delivery: deliveries per second; time from accepted to first attempt and to success, as p50, p95
-  and p99. These come from our own timestamps, because Locust sees only the API.
+  and p99; the wait from due to claimed on its own, with the poll interval next to it. These come from our own timestamps, because Locust sees only the API.
 - Claiming: duration of the claim transaction, claims that found nothing, and unused send slots
 - Correctness: accepted events that never arrived (must be 0) and duplicates seen by the receiver
 - Resources: CPU and memory per container, database connections, queue depth
@@ -1275,6 +1364,6 @@ If F is clearly faster than E, and E shows more empty claims, claiming per custo
 | 2 | Should `410` also disable the endpoint? Standard Webhooks recommends it. | Decided in step 4: no. v1 fails only that delivery; one wrong response should not stop an endpoint. | Decided |
 | 3 | Should endpoints that fail for days be disabled automatically? | Not in v1 | After v1.0 |
 | 4 | Should customers prove that they own an endpoint URL? | Not in v1; needed before any real public use | After v1.0 |
-| 5 | Poll for due work, or wake workers with `LISTEN/NOTIFY`? | Poll with a short, jittered interval; measure first | Step 6 |
+| 5 | Poll for due work, or wake workers with `LISTEN/NOTIFY`? | Poll with a short, jittered interval. Step 6 measures the waiting time. The comparison with Kafka needs a fair Postgres case either way. | Step 7 |
 | 6 | Which Kafka client, and are share groups (acknowledging single messages) usable from Python? | Check the current state then | Step 7 |
 | 7 | Keep both transports after v1.0? | Decide from the measured results | After v1.0 |

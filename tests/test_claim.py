@@ -7,7 +7,14 @@ from uuid import UUID
 
 import pytest
 from conftest import api_settings, create_customer, running_client, send_event
-from queue_world import LEASE_SECONDS, ManualClock, QueueWorld, claim_one, queue_world
+from queue_world import (
+    LEASE_SECONDS,
+    NO_LIMITS,
+    ManualClock,
+    QueueWorld,
+    claim_one,
+    queue_world,
+)
 from sqlalchemy import TextClause, text, update
 
 from webhook_relay.api.app import create_app
@@ -217,10 +224,10 @@ async def test_claiming_does_not_block_new_events(own_database: DatabaseSettings
         customer = await create_customer(world.sessions)
         endpoint_id = await world.endpoint(customer.id)
         await world.deliveries(endpoint_id, 2)
-        now = world.clock.now()
+        now, key_id = world.clock.now(), world.cipher.key_id
         async with world.sessions.begin() as session:
-            assert await sql.lock_next_customer(session, world.cipher.key_id, now) == customer.id
-            endpoint = await sql.lock_next_endpoint(session, customer.id, world.cipher.key_id, now)
+            assert await sql.lock_next_customer(session, key_id, NO_LIMITS, now) == customer.id
+            endpoint = await sql.lock_next_endpoint(session, customer.id, key_id, NO_LIMITS, now)
             assert endpoint is not None
             await session.execute(update(Endpoint).values(last_claimed_at=now))
             await session.execute(update(Customer).values(last_claimed_at=now))
@@ -234,6 +241,10 @@ async def test_claiming_does_not_block_new_events(own_database: DatabaseSettings
     [
         (sql.LOCK_NEXT_CUSTOMER, "ix_deliveries_endpoint_id_generation_next_attempt_at_pending"),
         (sql.LOCK_NEXT_ENDPOINT, "ix_deliveries_endpoint_id_generation_next_attempt_at_pending"),
+        (sql.LOCK_NEXT_CUSTOMER, "ix_deliveries_customer_id_endpoint_id_in_flight"),
+        (sql.LOCK_NEXT_ENDPOINT, "ix_deliveries_customer_id_endpoint_id_in_flight"),
+        (sql.COUNT_ENDPOINT_IN_FLIGHT, "ix_deliveries_customer_id_endpoint_id_in_flight"),
+        (sql.COUNT_CUSTOMER_IN_FLIGHT, "ix_deliveries_customer_id_endpoint_id_in_flight"),
         (sql.CLAIM_DUE, "ix_deliveries_endpoint_id_generation_next_attempt_at_pending"),
         (sql.LOCK_EXPIRED, "ix_deliveries_lease_expires_at_in_flight"),
         (sql.STOP_STALE, "ix_deliveries_endpoint_id_generation_next_attempt_at_pending"),
@@ -247,7 +258,7 @@ async def test_queries_can_always_use_the_partial_indexes(
     types = {
         **dict.fromkeys(("now", "lease_expires_at"), "timestamptz"),
         **dict.fromkeys(("customer_id", "endpoint_id", "worker_id"), "uuid"),
-        **dict.fromkeys(("limit", "generation"), "bigint"),
+        **dict.fromkeys(("limit", "generation", "endpoint_limit", "customer_limit"), "bigint"),
         "key_id": "text",
     }
     query = statement.text
@@ -317,8 +328,8 @@ async def test_searches_read_the_index_and_not_the_backlog(
                 {"g": generation, "id": backlog},
             )
             await session.execute(text("ANALYZE"))
-        claim: dict[str, object] = {"now": now, "key_id": key_id}
-        assert await rows_read(world, sql.LOCK_NEXT_CUSTOMER, **claim) < 1000
+        claim: dict[str, object] = {"now": now, "key_id": key_id, "endpoint_limit": 5}
+        assert await rows_read(world, sql.LOCK_NEXT_CUSTOMER, customer_limit=20, **claim) < 1000
         claim["customer_id"] = customer_id
         assert await rows_read(world, sql.LOCK_NEXT_ENDPOINT, **claim) < 1000
         other = {"now": now, "key_id": "other"}
@@ -349,3 +360,29 @@ async def rows_read(world: QueueWorld, statement: TextClause, **parameters: obje
         plan = (await session.scalars(explain, parameters)).one()
         await session.rollback()
     return count(plan[0]["Plan"])
+
+
+async def test_counting_reads_only_what_is_in_flight(world: QueueWorld) -> None:
+    """Beside many finished deliveries, with real statistics and every plan allowed."""
+    customer_id, endpoint_id, _ = await world.new_target(30)
+    queue = world.queue()
+    assert len(await queue.claim(5) or []) == 5
+    async with world.sessions.begin() as session:
+        for statement in (
+            "INSERT INTO events (id, customer_id, idempotency_key, payload, payload_sha256,"
+            " created_at) SELECT gen_random_uuid(), :customer_id, 'k' || i, '{}',"
+            " decode(repeat('00', 32), 'hex'), now() FROM generate_series(1, 20000) i",
+            "INSERT INTO deliveries (id, customer_id, event_id, endpoint_id, status, created_at,"
+            " completed_at) SELECT gen_random_uuid(), :customer_id, id, :endpoint_id, 'succeeded',"
+            " now(), now() FROM events WHERE idempotency_key LIKE 'k%'",
+        ):
+            names = {"customer_id": customer_id, "endpoint_id": endpoint_id}
+            used = {name: value for name, value in names.items() if f":{name}" in statement}
+            await session.execute(text(statement), used)
+        await session.execute(text("ANALYZE"))
+    one = {"customer_id": customer_id, "endpoint_id": endpoint_id}
+    assert await rows_read(world, sql.COUNT_ENDPOINT_IN_FLIGHT, **one) == 5
+    assert await rows_read(world, sql.COUNT_CUSTOMER_IN_FLIGHT, customer_id=customer_id) == 5
+    search = {"now": world.clock.now(), "key_id": world.cipher.key_id, "endpoint_limit": 10}
+    assert await rows_read(world, sql.LOCK_NEXT_CUSTOMER, customer_limit=20, **search) < 100
+    assert await rows_read(world, sql.LOCK_NEXT_ENDPOINT, customer_id=customer_id, **search) < 100
