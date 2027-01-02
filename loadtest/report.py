@@ -408,10 +408,15 @@ class Report:
     def _remarks(self) -> str:
         if not self._runs:
             return "Nothing measured yet."
-        lines = []
+        marked: dict[tuple[str, str], list[str]] = {}
         for key, run in sorted(self._runs.items()):
-            if run["marks"]:
-                lines.append(f"- {key}: {', '.join(run['marks'])}")
+            name, _, number = key.rpartition("-")
+            for mark in run["marks"]:
+                marked.setdefault((name, mark), []).append(number)
+        lines = [
+            f"- {name}, {'run' if len(numbers) == 1 else 'runs'} {', '.join(numbers)}: {mark}"
+            for (name, mark), numbers in marked.items()
+        ]
         for item in self._interrupted:
             times = "once" if item.times == 1 else f"{item.times} times"
             lines.append(f"- {item.key}: interrupted {times}, without a result")

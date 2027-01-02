@@ -185,13 +185,15 @@ def test_deliveries_that_never_finished(runs: dict[str, dict[str, Any]]) -> None
 
 def test_remarks_show_what_went_wrong(runs: dict[str, dict[str, Any]], tmp_path: Path) -> None:
     runs["b-2"]["marks"] = ["machine busy"]
+    runs["a-low-3"]["marks"] = runs["a-low-4"]["marks"] = ["machine busy"]
     runs["a-low-1"]["correctness"]["unanswered_requests"] = 3
     store = RunStore(tmp_path)
     for _ in range(2):
         store.note_start("c-1")
     shown = Report(runs, store.interrupted()).tables()["remarks"]
     assert shown.splitlines() == [
-        "- b-2: machine busy",
+        "- a-low, runs 3, 4: machine busy",
+        "- b, run 2: machine busy",
         "- c-1: interrupted 2 times, without a result",
         "- Requests without a clear answer, all runs together: 3",
     ]
