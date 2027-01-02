@@ -271,6 +271,8 @@ def percentiles(groups: list[Group], share: float) -> str:
 
 
 def spread(values: Sequence[float], unit: str) -> str:
+    if len(values) == 1:
+        return f"{values[0]:,.0f}{unit}"
     return f"{median(values):,.0f}{unit} ({min(values):,.0f} to {max(values):,.0f})"
 
 
