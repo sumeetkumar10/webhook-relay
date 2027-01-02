@@ -43,9 +43,10 @@ async def world(own_database: DatabaseSettings, clock: ManualClock) -> AsyncIter
 
 
 async def claim_all(queue: DeliveryQueue) -> list[ClaimedDelivery]:
-    """Claim until the queue says that nothing can be claimed."""
+    """Claim until the queue says that nothing can be claimed. Only for one worker at a time."""
     found: list[ClaimedDelivery] = []
     while (batch := await queue.claim(100)) is not None:
+        assert batch, "a turn was used for nothing"
         found += batch
     return found
 
