@@ -60,7 +60,7 @@ per-file-ignores = { "tests/test_url_policy.py" = ["RUF001"] }
 
 [tool.mypy]
 strict = true
-files = ["src", "tests", "migrations", "examples"]
+files = ["src", "tests", "migrations", "examples", "monitoring", "loadtest"]
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
@@ -68,8 +68,14 @@ plugins = ["pydantic.mypy"]
 module = "asyncpg"
 ignore_missing_imports = true
 
+[[tool.mypy.overrides]]
+# No type information. Only the locustfile uses it.
+module = ["gevent", "gevent.*"]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]  # for loadtest
 # Locust brings a pytest plugin. The tests must never run with the changes it can make to sockets.
 addopts = "--strict-markers --strict-config -p no:locust"
 asyncio_mode = "auto"

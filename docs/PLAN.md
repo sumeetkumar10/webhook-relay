@@ -952,8 +952,9 @@ request counter starts empty, because most of its combinations never happen.
 - **Labels** hold only values from short fixed lists. `route` is the template, such as `/v1/events/{event_id}`, and
   unknown methods become `other`. Never an id, a URL, a host or a worker id. Prometheus adds `job` and `instance`, which
   is the address of our own container.
-- **Empty claims** are `nothing`, when nothing can be claimed, and `raced`, when another worker was faster. Only `raced`
-  speaks for a claiming bottleneck.
+- **Empty claims** are `nothing` and `raced`. `nothing` means that there was no customer to lock: nothing is due, everything
+  due is at its limit, or another worker holds the customer. `raced` means that a customer was locked, but another worker
+  had taken its deliveries or its last place. So neither alone tells whether workers wait for each other.
 - **Claimed** is the time read just before the claim transaction, also stored as `attempts.started_at`. So the claim
   itself counts in claimed to recorded. **Due** is the time read before the accept transaction, so the wait includes that
   commit.

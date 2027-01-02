@@ -1,0 +1,88 @@
+# The load test. Only loadtest/stack.py uses it, as a project of its own with its own volume:
+# python -m loadtest. The folder holds random keys and certificates that exist only for one run.
+
+x-folder: &folder
+  - ${LOAD_FOLDER}:/load
+
+x-receivers: &receivers
+  WEBHOOK_RELAY_RECEIVER_ALLOWLIST: receiver:8443,receiver:8080,receiver:8444
+  WEBHOOK_RELAY_RECEIVER_CA_FILE: /load/ca.pem
+
+# Health checks start a new process each time. They matter only until everything has started.
+x-quiet: &quiet
+  interval: 1h
+  timeout: 5s
+  retries: 1
+  start_period: 60s
+  start_interval: 500ms
+
+services:
+  postgres:
+    ports: !reset []
+    healthcheck: *quiet
+
+  migrate:
+    image: ${LOAD_SERVICE_IMAGE}
+    build: !reset null
+
+  api:
+    image: ${LOAD_SERVICE_IMAGE}
+    build: !reset null
+    environment: *receivers
+    ports: !reset []
+    healthcheck: *quiet
+
+  worker:
+    image: ${LOAD_SERVICE_IMAGE}
+    build: !reset null
+    environment: *receivers
+    volumes: *folder
+    # A killed worker must stay dead.
+    restart: !override "no"
+
+  metrics:
+    image: ${LOAD_SERVICE_IMAGE}
+    build: !reset null
+
+  prometheus:
+    ports: !reset []
+    healthcheck: *quiet
+
+  grafana:
+    ports: !reset []
+    healthcheck: *quiet
+
+  receiver:
+    image: webhook-relay-load:local
+    command: ["python", "-m", "loadtest.receiver", "/load/receiver.pem"]
+    user: ${LOAD_USER}
+    volumes: *folder
+    init: true
+    healthcheck:
+      <<: *quiet
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8081), 2)"]
+
+  locust:
+    image: webhook-relay-load:local
+    profiles: [load]
+    command: ["locust", "-f", "loadtest/locustfile.py", "--headless", "-u", "1", "-r", "1", "--host", "${LOAD_TARGET:-http://api:8000}", "--only-summary"]
+    user: ${LOAD_USER}
+    environment:
+      HOME: /tmp
+    volumes: *folder
+
+  stub:
+    image: webhook-relay-load:local
+    profiles: [load]
+    command: ["python", "-m", "loadtest.stub"]
+    init: true
+    healthcheck:
+      <<: *quiet
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), 2)"]
+
+  tls-client:
+    image: webhook-relay-load:local
+    profiles: [load]
+    command: ["python", "-m", "loadtest.tls_client", "/load/ca.pem", "${LOAD_SECONDS:-10}", "20"]
+    user: ${LOAD_USER}
+    volumes: *folder

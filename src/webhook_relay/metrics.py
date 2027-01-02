@@ -184,7 +184,11 @@ class WorkerMetrics:
         self._busy_slots.set_function(busy)
 
     def claim(self, result: str, seconds: float) -> None:
-        """Claimed something, raced (another worker was faster), found nothing, or an error."""
+        """The result is claimed, raced, nothing or error.
+
+        Raced: the customer was locked, but another worker had been faster. Nothing: no customer could
+        be locked, because nothing is due, all of it is at its limit, or another worker holds it.
+        """
         self._claim_seconds.labels(result).observe(seconds)
 
     def waited(self, due_at: datetime, claimed_at: datetime) -> None:

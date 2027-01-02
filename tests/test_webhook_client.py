@@ -8,8 +8,9 @@ from pathlib import Path
 import httpcore
 import httpx
 import pytest
-from receivers import FakeDns, Request, TestAuthority, answer, running_receiver
+from receivers import FakeDns, Request, answer, running_receiver
 
+from loadtest.certificates import TestAuthority
 from webhook_relay.clients import webhook
 from webhook_relay.clients.resolver import ResolutionError, Resolver
 from webhook_relay.clients.webhook import WebhookClient

@@ -149,6 +149,9 @@ activemq-data/
 # SageMath parsed files
 *.sage.py
 
+# Trial runs of the load test
+/.loadtest-trial/
+
 # Environments
 .env
 .envrc

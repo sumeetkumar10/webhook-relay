@@ -15,6 +15,14 @@ COPY migrations ./migrations
 # because builder versions disagree on how it treats nested directories.
 RUN chmod -R u=rwX,go=rX alembic.ini migrations
 
+# Only for the load test, with: docker build --target load. A normal build skips it, so Locust is not
+# in the image of the service.
+FROM build AS load
+RUN uv sync --locked --no-dev --group load --no-editable
+COPY loadtest ./loadtest
+RUN chmod -R u=rwX,go=rX /app
+ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=/app
+
 FROM python:3.12.16-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
 RUN useradd --system --uid 10001 --no-create-home app
 ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1

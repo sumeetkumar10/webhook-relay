@@ -518,7 +518,7 @@
       "id": 12,
       "type": "timeseries",
       "title": "Claims by result",
-      "description": "Empty claims are nothing (no claimable work) and raced (another worker was faster).",
+      "description": "Empty claims are nothing (nothing due, all at its limit, or the customer is locked by another worker) and raced (another worker was faster).",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
