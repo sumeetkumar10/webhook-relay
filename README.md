@@ -4,7 +4,8 @@ A webhook delivery service, built in steps with Python, FastAPI and PostgreSQL. 
 sends an event once, and the service stores it, signs it and delivers it to each of the customer's
 endpoints, with retries and replay.
 
-**Status: step 4 of 7. It accepts events, delivers them, retries and replays.** What works today:
+**Status: step 5 of 7. It accepts events, delivers them, retries and replays, and limits the requests in
+flight.** What works today:
 
 - Creating customers and API keys, and revoking keys, from the command line
 - Registering and reading endpoints over HTTP. Each endpoint gets a signing secret, which is shown
@@ -18,12 +19,15 @@ endpoints, with retries and replay.
 - Listing deliveries that failed for good, and replaying one of them or all of an endpoint
 - Disabling and enabling endpoints. Disabling is fast with any backlog, and enabling never releases a burst of
   old events. They are in the failed list and can be replayed.
+- Limiting requests in flight to 5 per endpoint and 20 per customer, over all workers together, so that a slow
+  or dead endpoint holds only its own share of the send slots
 - Refusing to connect to private and internal addresses, checked again for every attempt
 - Reading an event, its deliveries and their attempts
 - Health and readiness checks
 
-**Not yet: limits on requests in flight.** Until step 5, one slow endpoint can use all send slots of the
-workers.
+**What the limits do not do.** They protect healthy customers from a few slow ones, not from any number: with the
+defaults, three customers with four slow endpoints each fill all 50 send slots of a worker. Section 7.10 of the plan
+has the details, and measurements with and without limits.
 
 The design, its trade-offs and the remaining steps are in [docs/PLAN.md](docs/PLAN.md).
 

@@ -7,8 +7,8 @@ replay of failed deliveries and in-flight limits. It is a public portfolio proje
 The design, build order and acceptance criteria are in [docs/PLAN.md](docs/PLAN.md). Read the
 relevant section before changing behaviour. If code and plan disagree, stop and ask.
 
-**Status:** steps 1 (skeleton), 2 (events API), 3 (worker) and 4 (retries and replay) are built. Steps 5
-to 7 are not.
+**Status:** steps 1 (skeleton), 2 (events API), 3 (worker), 4 (retries and replay) and 5 (in-flight limits)
+are built. Steps 6 and 7 are not.
 
 ## Stack
 
