@@ -2,7 +2,8 @@
 
 **Temporary file.** `docs/step-5-plan.md` is here only for review and is removed from this branch before
 the PR is ready. CLAUDE.md and docs/PLAN.md also apply in full. Section 12 lists where this plan
-disagrees with PLAN.md or with the request.
+disagrees with PLAN.md or with the request. Approved on 2027-01-02, with two additions: what step 6 and 7 must
+do about the poll interval (section 11), and how the isolation results are reported (section 8).
 
 "Measured" and "checked" mean: tried on 2027-01-01 with a prototype in a throwaway copy, against a
 throwaway Postgres 18.7 container with default settings, on this Codespace (2 vCPUs of an AMD EPYC 7763,
@@ -11,7 +12,7 @@ from a single run.
 The prototype differed in one rare case: it did not pass the turn on when a customer was full only under the
 locks (last row of section 7).
 
-## 0. Decisions I need from you
+## 0. Decisions (all approved)
 
 1. **Two global settings instead of two columns.** PLAN.md section 4 has `max_in_flight` on `customers`
    and `endpoints`. I would leave both out of v1 (section 6).
@@ -366,8 +367,10 @@ The test endpoint gets its events in case 1 too, so the work is the same in all 
 - **Value:** time from `created_at` to `completed_at` of each healthy delivery, from our own tables. p50 and
   p95, separately for the healthy endpoint of the same customer and those of other customers.
 - **Runs:** 5 per case, each with an empty database, in rotating order. I report the median and the range.
-- **No hidden cases:** the run waits until every healthy delivery is done. If some are not done after 60 s, it
-  reports how many, and no percentile.
+- **Unfinished deliveries:** each run reports how many healthy deliveries were not done 10 s after the last event.
+  This number stands in the same table as the percentiles. The run then waits for the rest, up to 60 s, so that
+  the percentiles include every healthy delivery. If some are still missing, it says so and gives no percentile.
+- **Next to the numbers:** cases 1 and 2 mostly show the poll interval, not the work of delivering.
 - **Recorded:** CPU model, cores, memory, commit, Postgres version, settings, the longest delay of the sender,
   and the most slots that the test endpoint held.
 - **Label:** comparative, one shared 2-core machine, not a statement about capacity. Results go into PLAN.md
@@ -463,6 +466,9 @@ in 271) and the last. The unchanged prototype had none in 299.
 - **Section 7.6:** counting, the wake-up, and "before step 5" removed
 - **Section 7.10:** what is counted, global settings, how many slow customers fill a worker, results
 - **Section 8:** slots of a crashed worker; a place freed by another worker; all slots full
+- **Section 11, steps 6 and 7:** an idle worker notices a new event only at its next poll, after up to 0.75 s. A
+  comparison with Kafka would mostly measure that. Step 6 must report this waiting time separately, and step 7
+  needs a fair Postgres case, such as `LISTEN/NOTIFY` or a much shorter poll interval. Not built in this step.
 - **Defaults table, step 7 scope** (one index to rebuild) **and status lines**
 - **README:** the note "Not yet: limits on requests in flight" goes; the limits and what they do not do come in
 
