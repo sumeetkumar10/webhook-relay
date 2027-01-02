@@ -8,17 +8,27 @@ or with the request.
 Postgres 18.7 with default settings, with scratch scripts and the code of main at 0d30c87. Most checks ran once or
 twice. They are there to choose a design and to estimate run times. **They are not results.**
 
-## 0. Decisions for you
+## 0. Approved on 2027-01-02, with these changes
 
-1. **New dependencies and downloads over 10 MB** (section 9): `prometheus-client` for the service, `locust` for
-   the load test only, and the Prometheus (119 MB) and Grafana (517 MB) images. Sizes are compressed downloads;
-   8.1 GB of disk are free.
-2. **Queue depth stops counting at 10,000.** The dashboard then shows "10,000 or more" (section 3).
-3. **One new process, the queue exporter.** It alone reads metrics from Postgres (section 3).
-4. **The cost of the metrics is measured against the image of main**, not with an off switch (section 6, M).
-5. **PLAN.md section 7.10 keeps its two isolation tables as they are.** They have no raw files. Measuring them again
-   would take about 20 to 30 more minutes, and scenario C covers the question (section 14, point 7).
-6. **The full test takes about 2 h 15 min** by calculation (section 8). Nothing is cut so far.
+The five questions of this section were all answered with yes: dependencies and images, the cap of 10,000, one exporter
+process, cost measured against the image of main (pinned to 0d30c87), step 5 isolation tables stay with a note.
+**Where the changes below differ from the rest of this file, the changes count.**
+
+1. **D:** receivers answer after 500 ms. The number of deliveries that the killed worker held is recorded. If it is none, the
+   run has no recovery time, and never 0. D is compared only with its own time before the kill. The receiver counts a request
+   once it has processed it, even if the connection is gone.
+2. **G:** 2,000 waiting deliveries instead of 200.
+3. **Buckets** are listed in PLAN.md with reasons, and a test checks that the longest expected wait fits. Published
+   percentiles come from raw rows.
+4. **Grafana:** anonymous viewer only, no login form, no basic auth. A test shows that admin/admin is refused.
+5. **Locust:** its pytest plugin is turned off, and a test shows that the normal tests run without gevent. Not in the
+   service image.
+6. **Results** also hold the git tree hashes of `src`, `migrations` and the load test code. New result files do not count as
+   uncommitted code.
+7. **Lock share in E** is an upper limit, because claim duration includes waiting for a connection and for Postgres.
+8. **Unfinished deliveries** count in the percentiles as late, and their number is shown.
+9. **Another CPU model:** stop and ask. Finished runs are never deleted.
+10. **CI:** report how many minutes the metrics profile adds.
 
 ## 1. Branch, commits and files
 
