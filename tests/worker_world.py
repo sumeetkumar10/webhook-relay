@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from webhook_relay.clock import Clock
 from webhook_relay.database import Database, create_engine
+from webhook_relay.metrics import WorkerMetrics
 from webhook_relay.services.delivery_worker import DeliveryWorker
 from webhook_relay.settings import DatabaseSettings, WorkerSettings
 from webhook_relay.worker import DATABASE_CONNECTIONS, create_worker
@@ -52,6 +53,7 @@ def worker_settings(
 @dataclass
 class RunningWorker:
     worker: DeliveryWorker
+    metrics: WorkerMetrics
     engine: AsyncEngine
     task: asyncio.Task[bool]
 
@@ -65,11 +67,13 @@ async def running_worker(
     """A worker that is stopped cleanly at the end, which must succeed in time."""
     engine = create_engine(settings, max_connections=DATABASE_CONNECTIONS)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
-    worker = create_worker(settings, Database(sessions, settings.database_timeout_seconds), clock)
+    database = Database(sessions, settings.database_timeout_seconds)
+    metrics = WorkerMetrics()
+    worker = create_worker(settings, database, clock, metrics=metrics)
     prepare(worker)
     task = asyncio.create_task(worker.run())
     try:
-        yield RunningWorker(worker, engine, task)
+        yield RunningWorker(worker, metrics, engine, task)
         worker.stop()
         async with asyncio.timeout(settings.shutdown_seconds()):
             await task

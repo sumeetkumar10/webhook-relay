@@ -18,6 +18,7 @@ from webhook_relay.clock import Clock, SystemClock
 from webhook_relay.crypto import SecretCipher
 from webhook_relay.database import Database, close_engine, create_engine
 from webhook_relay.logging import configure_logging
+from webhook_relay.metrics import ApiMetrics, listening
 from webhook_relay.services.api_keys import ApiKeyService
 from webhook_relay.services.deliveries import DeliveryService
 from webhook_relay.services.endpoints import EndpointService
@@ -30,10 +31,11 @@ logger = logging.getLogger(__name__)
 
 
 class RequestLogMiddleware:
-    """Logs each request by its route template, because a real path can contain anything."""
+    """Logs and counts each request by its route template, because a path can contain anything."""
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, metrics: ApiMetrics) -> None:
         self._app = app
+        self._metrics = metrics
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -52,12 +54,16 @@ class RequestLogMiddleware:
             await self._app(scope, receive, send_and_note_status)
         finally:
             route = getattr(scope.get("route"), "path", "(no route)")
-            duration_ms = (time.perf_counter() - started) * 1000
-            logger.info("%s %s %d %.1fms", scope["method"], route, status_code, duration_ms)
+            seconds = time.perf_counter() - started
+            self._metrics.request(scope["method"], route, status_code, seconds)
+            logger.info("%s %s %d %.1fms", scope["method"], route, status_code, seconds * 1000)
 
 
-def create_app(settings: ApiSettings, clock: Clock | None = None) -> FastAPI:
+def create_app(
+    settings: ApiSettings, clock: Clock | None = None, metrics: ApiMetrics | None = None
+) -> FastAPI:
     clock = clock or SystemClock()
+    metrics = metrics or ApiMetrics()
     engine = create_engine(settings)
     database = Database(
         async_sessionmaker(engine, expire_on_commit=False), settings.database_timeout_seconds
@@ -65,8 +71,9 @@ def create_app(settings: ApiSettings, clock: Clock | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        yield
-        await close_engine(engine, settings.shutdown_timeout_seconds)
+        with listening(metrics.registry, settings.metrics_host, settings.metrics_port):
+            yield
+            await close_engine(engine, settings.shutdown_timeout_seconds)
 
     app = FastAPI(title="webhook-relay", lifespan=lifespan)
     app.state.services = Services(
@@ -80,7 +87,7 @@ def create_app(settings: ApiSettings, clock: Clock | None = None) -> FastAPI:
             settings.url_policy(),
             settings.max_active_endpoints,
         ),
-        events=EventService(database, clock),
+        events=EventService(database, clock, metrics),
         deliveries=DeliveryService(database),
         replay=ReplayService(
             database,
@@ -90,7 +97,7 @@ def create_app(settings: ApiSettings, clock: Clock | None = None) -> FastAPI:
         ),
     )
     app.add_middleware(CloseUnreadBodyMiddleware)
-    app.add_middleware(RequestLogMiddleware)
+    app.add_middleware(RequestLogMiddleware, metrics=metrics)
     install_error_handlers(app)
     app.include_router(health.router)
     app.include_router(endpoints.router)

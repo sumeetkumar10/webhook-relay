@@ -2,6 +2,7 @@
 *
 !LICENSE
 !alembic.ini
+!loadtest
 !migrations
 !pyproject.toml
 !src

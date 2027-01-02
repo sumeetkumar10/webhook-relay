@@ -261,10 +261,14 @@ def test_bad_ca_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
             load_settings(WorkerSettings)
 
 
+# Compose sets these on purpose. See test_metrics_listener.py.
+METRICS = {"metrics_host", "metrics_port"}
+
+
 def test_compose_passes_the_defaults_of_the_worker(monkeypatch: pytest.MonkeyPatch) -> None:
     """compose.yaml repeats the defaults, so the two could drift apart."""
     compose = (Path(__file__).parent.parent / "compose.yaml").read_text()
-    worker = compose[compose.index("\n  worker:\n") : compose.index("\nvolumes:\n")]
+    worker = compose[compose.index("\n  worker:\n") : compose.index("\n  # The rest starts only")]
     passed = dict(re.findall(r"(WEBHOOK_RELAY_\w+): \$\{\w+:-(.*)\}", worker))
     assert "stop_grace_period: ${WEBHOOK_RELAY_SHUTDOWN_GRACE_SECONDS:-30}s" in worker
     set_valid(monkeypatch)
@@ -274,7 +278,7 @@ def test_compose_passes_the_defaults_of_the_worker(monkeypatch: pytest.MonkeyPat
     assert load_settings(WorkerSettings) == defaults
     named = {name.removeprefix("WEBHOOK_RELAY_").lower() for name in passed}
     expected = set(WorkerSettings.model_fields) - set(DatabaseSettings.model_fields)
-    assert named == expected - {"encryption_key", "receiver_ca_file"}
+    assert named == expected - {"encryption_key", "receiver_ca_file", *METRICS}
 
 
 def test_compose_passes_the_defaults_of_the_api(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -288,7 +292,7 @@ def test_compose_passes_the_defaults_of_the_api(monkeypatch: pytest.MonkeyPatch)
     assert load_settings(ApiSettings) == defaults
     named = {name.removeprefix("WEBHOOK_RELAY_").lower() for name in passed}
     expected = set(ApiSettings.model_fields) - set(DatabaseSettings.model_fields)
-    assert named == expected - {"encryption_key"}
+    assert named == expected - {"encryption_key", *METRICS}
 
 
 def test_short_retries_are_only_in_the_demo() -> None:

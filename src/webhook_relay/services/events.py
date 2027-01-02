@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from webhook_relay.clock import Clock
 from webhook_relay.database import Database
 from webhook_relay.errors import IdempotencyKeyReusedError, NotFoundError
+from webhook_relay.metrics import ApiMetrics
 from webhook_relay.payload import check_payload
 from webhook_relay.repositories import deliveries, events
 from webhook_relay.services.deliveries import DeliveryInfo, to_info
@@ -34,9 +35,10 @@ class EventInfo:
 
 
 class EventService:
-    def __init__(self, database: Database, clock: Clock) -> None:
+    def __init__(self, database: Database, clock: Clock, metrics: ApiMetrics | None = None) -> None:
         self._database = database
         self._clock = clock
+        self._metrics = metrics or ApiMetrics()
 
     async def accept(
         self, customer_id: UUID, idempotency_key: str, payload: bytes
@@ -76,7 +78,9 @@ class EventService:
                 original.id, original.created_at, original.delivery_count, replayed=True
             )
 
-        return await self._database.transaction(store)
+        accepted = await self._database.transaction(store)
+        self._metrics.event_accepted(repeated=accepted.replayed, deliveries=accepted.delivery_count)
+        return accepted
 
     async def get(self, customer_id: UUID, event_id: UUID) -> EventInfo:
         async def read(session: AsyncSession) -> EventInfo:
