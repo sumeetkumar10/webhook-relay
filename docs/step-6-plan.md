@@ -305,28 +305,29 @@ uv run python -m loadtest report    # writes the tables in docs/PLAN.md
   Codespace came back with another CPU model. Mixing these would make the numbers worthless.
 - **No tuning between runs.** The check above enforces it. Problems go into the report.
 
-**Calculated duration.** Setup is assumed to take 20 s per run. I replace this table with measured times after the trials.
+**Measured duration,** from one full-length trial of every scenario on 2027-01-02:
 
 | Part | Runs | Per run | Together |
 |---|---|---|---|
-| K, controls | 6 | 50 s | 5 min |
-| Ramp | 1 | 4.5 min | 5 min |
-| A, three levels | 15 | 110 s | 28 min |
-| B (also the middle case of M) | 5 | 90 s | 8 min |
-| C | 5 | 110 s | 9 min |
-| D | 5 | 155 s | 13 min |
-| E and F | 10 | 90 s | 15 min |
-| G, HTTP and HTTPS | 10 | 35 s | 6 min |
-| M, B with main and with the whole profile | 10 | 90 s | 15 min |
-| M, highest accept rate, two cases | 10 | 60 s | 10 min |
-| **Sum** | **77** | | **about 1 h 55 min, with a 20% margin about 2 h 15 min** |
+| K, Locust and receiver | 6 | 63 s and 16 s | 4 min |
+| M, one update | 3 | 3 s | 0 min |
+| Ramp | 1 | 250 s | 4 min |
+| A, three levels | 15 | 99 s | 25 min |
+| B (also the middle case of M) | 5 | 77 s | 6 min |
+| C | 5 | 98 s | 8 min |
+| D | 5 | 147 s | 12 min |
+| E and F | 10 | 82 s | 14 min |
+| G with 2,000 deliveries, HTTP and HTTPS | 10 | 34 s | 6 min |
+| M, B with main and with the whole profile | 10 | 88 s | 15 min |
+| M, highest accept rate, two cases | 10 | 56 s | 9 min |
+| **Sum** | **80** | | **103 min, about 1 h 45 min with building the images** |
 
 **If the trials show more than 3 hours, I would cut in this order:** the accept rate part of M, then the whole-profile
 case of M, then the lowest level of A. I would not cut runs per scenario, because rule 2 in section 11 asks for five.
 
 **Raw files.** One JSON per run: the recorded values above, and for each duration the number of deliveries per
-millisecond (per 10 ms above one second). That is enough to compute every percentile again, and should be a few
-kilobytes. Lists of event ids stay out; only the counts are saved, and the ids of lost events if there are any.
+millisecond (per 10 ms above one second). That is enough to compute every percentile again, and is up to about
+37 kB. Lists of event ids stay out; only the counts are saved, and the ids of lost events if there are any.
 
 **Tables.** `report` writes between markers in PLAN.md, for sections 7.10 (G) and 11. `report --check` runs in CI through
 pytest and fails if a table and the files differ. The tables show the median and the range of five runs.

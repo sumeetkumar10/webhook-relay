@@ -1427,6 +1427,8 @@ shows that claiming is far from being the limit.
 before the kill is the deliveries accepted until 5 s before it. Each run reports how many deliveries the killed worker held.
 If it held none, the run has no recovery time, which is not the same as 0 s. The receiver counts a request once it has
 processed it, even if the sender is gone by then: a real receiver does not undo its work either.
+The places of the killed worker stay taken until its leases are reclaimed (section 8), so a queue builds up meanwhile, and the
+recovered deliveries wait in it like all others. The recovery time includes that.
 
 **Metrics**
 

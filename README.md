@@ -187,7 +187,7 @@ metric.
 
 ```bash
 uv run python -m loadtest trial --only a-low,b    # two short runs, to try it
-uv run python -m loadtest run                     # the full test, over two hours
+uv run python -m loadtest run                     # the full test, about 1 h 45 min
 ```
 
 It uses containers and a database of its own. If it is interrupted, the same command continues it. Method and
