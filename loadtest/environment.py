@@ -18,7 +18,7 @@ FILES = ("compose.yaml", "compose.load.yaml", "Dockerfile", "pyproject.toml", "u
 
 def git(*arguments: str) -> str:
     done = subprocess.run(["git", *arguments], cwd=ROOT, capture_output=True, text=True, check=True)
-    return done.stdout.strip()
+    return done.stdout.rstrip("\n")  # a leading space has a meaning in git status
 
 
 def uncommitted_changes() -> list[str]:
@@ -42,8 +42,8 @@ def identity(*, trial: bool) -> dict[str, Any]:
         "cores": os.cpu_count(),
         "trial": trial,
     }
-    if trial and uncommitted_changes():
-        changes = git("diff", "HEAD", "--", ".", ":!docs") + "".join(uncommitted_changes())
+    # Trials run while the code still changes, but only what a run uses makes a difference.
+    if trial and (changes := git("diff", "HEAD", "--", *TREES, *FILES)):
         found["uncommitted"] = hashlib.sha256(changes.encode()).hexdigest()[:12]
     return found
 

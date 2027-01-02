@@ -1,6 +1,6 @@
 # webhook-relay: design and build plan
 
-**Status:** steps 1 to 5 are built. Steps 6 and 7 are not.
+**Status:** steps 1 to 5 are built. Step 6 is built, but the full load test has not run yet. Step 7 is not built.
 
 ## Contents
 
@@ -99,6 +99,7 @@ flowchart LR
 | Sweeper | Periodic loop in every worker process. Returns expired leases and expired dispatches to the queue, and stops waiting deliveries of disabled endpoints. Several can run at once. |
 | Dispatcher | Step 7 only. Picks due deliveries, reserves in-flight slots and publishes messages to Kafka. |
 | CLI | Creates customers and API keys, revokes keys. There is no public sign-up. |
+| Queue exporter | Reads the state of the queue from Postgres for Prometheus. Starts only with the Compose profile `metrics`. Changes nothing, and no delivery depends on it. See section 7.12. |
 
 The transport is a configuration setting. Both stay available through v1.0.
 
@@ -867,6 +868,9 @@ Other customers do not.
 A worker warns at startup if one customer can fill all its slots. It refuses to start if the endpoint limit is
 higher than the customer limit.
 
+**The next two tables were written by hand in step 5, and their raw results were not saved.** The load test of section 11
+does save them, and its scenario C answers the same question.
+
 **Measured on 2027-01-02, comparative only.** The numbers compare three cases on one shared machine. They say
 nothing about capacity, and they are not the baseline of section 11.
 
@@ -904,9 +908,18 @@ with one healthy endpoint sends 8 events per second.
   commit 714bd70. One worker with the default settings. Healthy receivers answer after 20 ms.
 - **To repeat it:** `uv run python tests/measure_isolation.py one-slow-endpoint` and `one-slow-customer`.
 
-*One fast endpoint.* A backlog of 200 deliveries and a receiver that answers after 5 ms, limit 5, one worker, same
-machine, 5 runs each. Waking the claim loop (section 7.6) raised this from 9.9 deliveries per second (9.3 to 10.0) to
-120 (112 to 127).
+*One fast endpoint.* A backlog of 2,000 deliveries and a receiver that answers after 5 ms, limit 5, one worker. This is
+scenario G of section 11, which generates the table. Empty cells are not measured yet.
+
+<!-- loadtest:fast-endpoint -->
+| Receiver | Deliveries/s | Seconds for 2,000 |
+|---|---|---|
+| HTTP |  |  |
+| HTTPS |  |  |
+<!-- /loadtest:fast-endpoint -->
+
+In step 5, waking the claim loop (section 7.6) raised the rate of a backlog of 200 from 9.9 to 120 per second. No script and no
+raw results of that measurement exist. It probably used HTTP.
 
 ### 7.11 Database driver and encryption packages
 
@@ -1024,6 +1037,9 @@ These are starting values chosen by reasoning, not measurements. All are configu
 | Sweep interval | 5 s | Short compared with the lease |
 | Send slots per worker | 50 | More than twice the customer limit |
 | In-flight limit per endpoint / customer | 5 / 20 | Two full customers cannot fill one worker. Three can; see section 7.10. |
+| Metrics port | none; 9100 in Compose | Nobody gets a listener without asking for it |
+| Refreshing the queue values | 5 s | As often as Prometheus asks |
+| Counting the queue (not configurable) | up to 10,000 | Keeps the cost independent of the backlog; see section 7.12 |
 | Dispatch deadline (step 7) | 60 s | Long compared with the expected wait in Kafka |
 | Response bytes read | 64 KiB | The body is not used |
 | Bulk replay, per batch / per call | 500 / 10,000 | Short transactions, and calls that end in reasonable time |
@@ -1070,6 +1086,9 @@ same `webhook-id` twice.
 | Kafka | Down or slow while consuming | Deliveries stay `queued` until the dispatch deadline | Dispatched again with a new fence | No |
 | Kafka | Loses its data | Same as messages never published | Dispatch deadline | No |
 | Kafka | Delivers an old or repeated message | Fence does not match, message is skipped | None needed | No |
+| Queue exporter | Down, or cannot read Postgres | The queue values disappear from the dashboard. Deliveries are not affected. | Docker Compose starts it again; it tries again every 5 seconds | No |
+| Prometheus or Grafana | Down | No dashboard, and a gap in the history. Nothing else. | Start them again | No |
+| API or worker | Its metrics port is taken | It does not start and says why | Free the port or choose another | No |
 | Receiver | DNS error, refused connection, TLS error or timeout | Attempt `failed` | Retried with backoff | Yes, after a timeout |
 | Receiver | Resolves to a non-public address | Not contacted, `blocked_address` | Retried with backoff, then `failed` | No |
 | Receiver | Its port is no longer allowed | Not contacted, `blocked_port` | Retried with backoff, then `failed` | No |
@@ -1108,6 +1127,7 @@ internet are not trusted.
 | Client opens a very large number of connections | None in v1 | A real deployment needs a reverse proxy that limits connections. Not part of this project. |
 | Service used to send traffic at a third party | In-flight and endpoint limits, backoff | URL ownership is not verified in v1 (open question) |
 | Malicious receiver holds connections or sends huge responses | Total deadline, read limit, no decompression | None known |
+| Metrics read by strangers | Own port that Compose does not publish, never a route of the public API. Prometheus and Grafana only on this machine. | Anyone who reaches the network of the containers can read them. They hold no ids, URLs or payloads. |
 | Secrets in logs | Never logged; settings use secret types; covered by a test | None known |
 | Malicious dependency release | Lock file, 7-day minimum age for hand-pinned versions and all locked Python packages, new dependencies need approval | A bad release that nobody notices within 7 days |
 
@@ -1335,7 +1355,8 @@ Postgres.
 
 ## 11. Load test method
 
-**No results have been measured yet.** The tables stay empty until they have been.
+**No results have been measured yet.** The tables stay empty until they have been. They are generated from the saved
+results in [docs/results/step-6](results/step-6) and never written by hand.
 
 **Question.** What can this service handle on small hardware, and what does the Kafka transport
 change?
@@ -1345,6 +1366,15 @@ test receiver and, for Kafka runs, Kafka. The load generator competes with the s
 shared virtual machine. The numbers therefore compare setups on this machine; they do not show what
 the service could do in production. Each run records the CPU model, memory, commit, image versions
 and settings.
+
+**Commands**
+
+```bash
+uv run python -m loadtest run       # the full test. The same command continues it after a stop.
+uv run python -m loadtest status    # what is done, what is left
+uv run python -m loadtest report    # writes the tables in this file
+uv run python -m loadtest trial     # short runs, kept out of the results
+```
 
 **Properties of the design that affect the results**
 
@@ -1364,31 +1394,52 @@ and settings.
   claimed to delivered. Step 7 compares Kafka with a fair Postgres case, such as `LISTEN/NOTIFY` or a much
   shorter poll interval, states the interval of the dispatcher, and publishes what each case costs when idle.
 
-**Scenarios**
+**Scenarios.** One API process, two workers, default settings except the limits below, payloads of 1 KiB. Healthy receivers
+answer after 20 ms unless stated otherwise.
 
 | # | Scenario | In-flight limits (endpoint / customer) | What it shows |
 |---|---|---|---|
-| A | Steady event rate, healthy receivers, several customers | 5 / 20 (defaults) | Normal latency |
-| B | Prepared backlog for several customers, no new events, workers started | 5 / 20 (defaults) | Delivery throughput with default limits |
-| C | As A, with one slow and one dead endpoint | 5 / 20 (defaults) | Isolation of healthy endpoints |
-| D | As A, with one worker killed during the run | 5 / 20 (defaults) | Recovery time, losses and duplicates |
-| E | Prepared backlog, one busy customer with 20 endpoints | 5 / 100 | Throughput when all claims are serialized |
+| A | Steady event rate for 60 s, 4 customers with 2 healthy endpoints each, at three levels | 5 / 20 (defaults) | Normal latency |
+| B | Prepared backlog of 8,000 for 4 customers with 5 endpoints each, no new events, workers started | 5 / 20 (defaults) | Delivery throughput with default limits |
+| C | As A at the middle level. Customer 1 also has a slow endpoint (answers after 5 s), customer 2 a dead one (connecting times out) | 5 / 20 (defaults) | Isolation of healthy endpoints |
+| D | As A at the middle level for 90 s, receivers answer after 500 ms, one of the two workers is killed after 15 s | 5 / 20 (defaults) | Recovery time, losses and duplicates |
+| E | Backlog of 8,000, one busy customer with 20 endpoints | 5 / 100 | Throughput when all claims are serialized |
 | F | The same backlog, 20 customers with 1 endpoint each | 5 / 100 | Throughput when claims can run side by side |
+| G | Backlog of 2,000 for one endpoint that answers after 5 ms, one worker, over HTTP and over HTTPS | 5 / 20 (defaults) | The speed of a single endpoint; see section 7.10 |
+| M | B with the image of main before step 6 (commit 0d30c87), with this one, and with Prometheus and Grafana as well. Also the highest accept rate, without workers | 5 / 20 (defaults) | What the metrics cost |
+| K | Locust against a stub, and a TLS client against the receiver | | Whether the tools are the limit |
+| Ramp | Rising event rates, 30 s each, until the queue keeps growing | 5 / 20 (defaults) | The capacity, from which the levels of A follow |
 
 E and F differ only in how the endpoints are divided between customers. Both have 20 endpoints and
 allow 100 deliveries in flight in total. The customer limit is raised because the default of 20
 would hold back E but not F, and would hide the effect of claiming. Both run with at least two
 claiming processes (workers, or dispatchers with Kafka), because one process never waits for itself.
-If F is clearly faster than E, and E shows more empty claims, claiming per customer is a bottleneck.
+
+**When claiming per customer counts as a bottleneck.** Fixed before the first result: F is at least 10% faster than E in the
+median, the ranges do not overlap, and E has more empty claims. If both end at the limit of the CPU, this rule answers no
+without proving much. So E also reports its **lock share**: the time of all claims that held the customer, divided by the
+length of the run. **It is an upper limit, and can be far too high.** A worker measures a claim from outside. That includes
+waiting for a connection, for Postgres to answer, and for its own turn on a busy CPU, and during none of these the lock
+has to be held. Two workers can also measure at the same time, so it can exceed 100%. Only a small share is informative: it
+shows that claiming is far from being the limit.
+
+**D is compared only with itself.** Its receivers are slower than those of A, so that requests are open at the kill. The time
+before the kill is the deliveries accepted until 5 s before it. Each run reports how many deliveries the killed worker held.
+If it held none, the run has no recovery time, which is not the same as 0 s. The receiver counts a request once it has
+processed it, even if the sender is gone by then: a real receiver does not undo its work either.
 
 **Metrics**
 
-- API: accepted events per second, p50, p95 and p99 response time, errors (from Locust)
-- Delivery: deliveries per second; time from accepted to first attempt and to success, as p50, p95
-  and p99; the wait from due to claimed on its own, with the poll interval next to it. These come from our own timestamps, because Locust sees only the API.
-- Claiming: duration of the claim transaction, claims that found nothing, and unused send slots
+- API: accepted events per second, p50, p95 and p99 response time, errors (from Locust, counted from the planned time)
+- Delivery: deliveries per second; the wait from due to claimed, the time from claimed to recorded, and the time from accepted
+  to success, as p50, p95 and p99. These come from our own timestamps in Postgres, because Locust sees only the API.
+  They never come from the histogram buckets of section 7.12.
+- Claiming: duration of the claim transaction, empty claims, and unused send slots
 - Correctness: accepted events that never arrived (must be 0) and duplicates seen by the receiver
 - Resources: CPU and memory per container, database connections, queue depth
+
+**Deliveries per second** of B, E and F come from the middle 80% of the deliveries, without the start of the workers and the
+tail. G counts everything from the first claim to the last result.
 
 **Rules**
 
@@ -1396,26 +1447,141 @@ If F is clearly faster than E, and E shows more empty claims, claiming per custo
    baseline. Step 7 measures **both** transports again from one commit, so that other code changes
    do not affect the comparison.
 2. Five runs per scenario and transport, alternating transports. Report the median and the range.
-3. Empty database and a warm-up period before each run.
+3. Empty database, new containers, and a warm-up of 15 s before each steady run. For a prepared backlog, the first and the last
+   tenth are left out instead.
 4. Send at a fixed rate instead of waiting for responses, so that a slow API does not quietly lower
    the load. Record the rate actually reached and Locust's own CPU use.
 5. Kafka runs only during Kafka runs. Its memory and CPU use is part of its cost.
 6. Every result is published with its in-flight limits and the number of worker, dispatcher and API
    processes.
 7. Failed or surprising runs are reported, not removed.
+8. **Nothing is tuned between runs.** The command refuses to start with uncommitted code, and to continue with other code or on
+   another CPU model. It never deletes a finished run.
+9. **Unfinished deliveries stay in the percentiles** as later than all others. Two numbers show them: **late** deliveries were
+   not done 10 s after the last event, and **never finished** ones not even when the run ended.
+10. Each result holds the git hashes of the code that ran. With a squash merge the commit of a run is not on main, but these can
+    be compared: `git rev-parse main:src`, and the same for `migrations` and `loadtest`.
 
-**Baseline, step 6 (Postgres transport)**
+**Load levels.** The levels of A are about 25%, 50% and 75% of the highest rate that the service kept up with in a trial of the
+ramp, in whole steps. They were fixed before the first result.
 
-| Scenario | Accepted/s | API p95 | Deliveries/s | Accepted to success p95 | Lost | Duplicates |
+### Baseline, step 6 (Postgres transport)
+
+Every cell shows the median of five runs, with the lowest and highest in brackets. An empty cell is not measured yet, and a dash
+means that the value makes no sense there.
+
+<!-- loadtest:environment -->
+Not measured yet.
+<!-- /loadtest:environment -->
+
+**Throughput and correctness**
+
+<!-- loadtest:baseline -->
+| Scenario | Limits | Accepted/s | API p50 | API p95 | API p99 | Deliveries/s | Lost | Duplicates |
+|---|---|---|---|---|---|---|---|---|
+| A, low (10 events/s) | 5 / 20 |  |  |  |  |  |  |  |
+| A, middle (20 events/s) | 5 / 20 |  |  |  |  |  |  |  |
+| A, high (30 events/s) | 5 / 20 |  |  |  |  |  |  |  |
+| B | 5 / 20 | - | - | - | - |  |  |  |
+| C (20 events/s) | 5 / 20 |  |  |  |  |  |  |  |
+| D (20 events/s) | 5 / 20 |  |  |  |  |  |  |  |
+| E | 5 / 100 | - | - | - | - |  |  |  |
+| F | 5 / 100 | - | - | - | - |  |  |  |
+<!-- /loadtest:baseline -->
+
+**Where the time goes.** Due to claimed is the wait for the next poll or for a free place. The poll interval is 0.25 to 0.75 s.
+The claim transaction counts in claimed to recorded. The waiting share is the part of all delivery time together that was spent
+waiting.
+
+<!-- loadtest:delay -->
+| Scenario | Healthy deliveries | Due to claimed p50 | p95 | Claimed to recorded p50 | p95 | Accepted to succeeded p50 | p95 | p99 | Waiting share | Late, whole run | Never finished |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| A, low (10 events/s) | all |  |  |  |  |  |  |  |  |  |  |
+| A, middle (20 events/s) | all |  |  |  |  |  |  |  |  |  |  |
+| A, high (30 events/s) | all |  |  |  |  |  |  |  |  |  |  |
+| C (20 events/s) | same customers |  |  |  |  |  |  |  |  |  |  |
+| C (20 events/s) | other customers |  |  |  |  |  |  |  |  |  |  |
+| D (20 events/s) | before the kill |  |  |  |  |  |  |  |  |  |  |
+| D (20 events/s) | after the kill |  |  |  |  |  |  |  |  |  |  |
+<!-- /loadtest:delay -->
+
+**Recovery after a killed worker (D)**
+
+<!-- loadtest:recovery -->
+| Run | Held by the killed worker | From the kill until the last of them arrived | Lost | Duplicates |
+|---|---|---|---|---|
+| 1 |  |  |  |  |
+| 2 |  |  |  |  |
+| 3 |  |  |  |  |
+| 4 |  |  |  |  |
+| 5 |  |  |  |  |
+<!-- /loadtest:recovery -->
+
+**Claiming for one customer (E) and for many (F)**
+
+<!-- loadtest:claiming -->
+| Scenario | Deliveries/s | Raced claims | Claims that found nothing | Mean claim | Lock share, at most | Machine busy |
 |---|---|---|---|---|---|---|
-| A | | | | | | |
-| B | | | | | | |
-| C | | | | | | |
-| D | | | | | | |
-| E | | | | | | |
-| F | | | | | | |
+| E |  |  |  |  |  |  |
+| F |  |  |  |  | - |  |
 
-**Comparison, step 7 (both transports, same commit)**
+**Is claiming per customer a bottleneck?** Not measured yet.
+<!-- /loadtest:claiming -->
+
+**What the metrics cost (M)**
+
+<!-- loadtest:metrics-cost -->
+| Measured | Main, without metrics | With metrics and exporter | Change | Also Prometheus and Grafana | Change |
+|---|---|---|---|---|---|
+| Deliveries/s, as in B |  |  |  |  |  |
+| Accepted events/s, as many as possible |  |  |  | - | - |
+
+| One update of all metrics of a delivery | One scrape of a worker |
+|---|---|
+|  |  |
+<!-- /loadtest:metrics-cost -->
+
+**Ramp**, a single run
+
+<!-- loadtest:ramp -->
+| Events/s | Accepted/s | API p95 | Most due at once | Oldest due at the end | Machine busy | Falls behind |
+|---|---|---|---|---|---|---|
+|  |  |  |  |  |  |  |
+<!-- /loadtest:ramp -->
+
+**Are the tools the limit? (K)** Each alone should reach at least three times what it has to do in the scenarios. That does not
+show that they leave the service alone: everything shares two cores.
+
+<!-- loadtest:controls -->
+| Alone | Requests/s | Longest delay of a request | Not sent | CPU cores used | CPU cores of its counterpart |
+|---|---|---|---|---|---|
+| Receiver, as fast as the client can |  | - | - |  |  |
+<!-- /loadtest:controls -->
+
+**The machine during the runs.** CPU in cores, of 2. "Everything else" belongs to no container: the network of the kernel, Docker
+and the Codespace itself. "Stolen" is time that other virtual machines took.
+
+<!-- loadtest:machine -->
+| Scenario | Postgres | Workers | API | Receiver | Locust | Everything else | Machine busy | Stolen | Unused send slots | Connections | Workers MiB | Postgres MiB |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| A, low (10 events/s) |  |  |  |  |  |  |  |  |  |  |  |  |
+| A, middle (20 events/s) |  |  |  |  |  |  |  |  |  |  |  |  |
+| A, high (30 events/s) |  |  |  |  |  |  |  |  |  |  |  |  |
+| B |  |  |  |  | - |  |  |  |  |  |  |  |
+| C (20 events/s) |  |  |  |  |  |  |  |  |  |  |  |  |
+| D (20 events/s) |  |  |  |  |  |  |  |  |  |  |  |  |
+| E |  |  |  |  | - |  |  |  |  |  |  |  |
+| F |  |  |  |  | - |  |  |  |  |  |  |  |
+<!-- /loadtest:machine -->
+
+**Remarks on single runs.** "Machine busy" means above 90%, and "tools use much CPU" that Locust and the receiver together used more
+than a quarter of the machine.
+
+<!-- loadtest:remarks -->
+Nothing measured yet.
+<!-- /loadtest:remarks -->
+
+### Comparison, step 7 (both transports, same commit)
 
 | Scenario | Transport | Accepted/s | API p95 | Deliveries/s | Accepted to success p95 | Lost | Duplicates |
 |---|---|---|---|---|---|---|---|

@@ -71,7 +71,11 @@ jobs:
       - name: Build the image
         run: docker compose build api
       - name: Start the stack
-        run: docker compose up --detach --wait api worker
+        run: |
+          docker compose up --detach --wait api worker
+          # Monitoring starts only when it is asked for, and Locust is not in the image.
+          test "$(docker compose ps --services | sort | paste -sd ' ')" = "api postgres worker"
+          if docker compose exec -T api python -c "import locust" 2> /dev/null; then exit 1; fi
       - name: Deliver a webhook to the demo receiver, as in README.md
         env:
           COMPOSE_FILE: compose.yaml:compose.demo.yaml
@@ -119,6 +123,20 @@ jobs:
           expect_status "$delivery" succeeded
           test "$(call "/v1/deliveries/$delivery" | jq -c '[.attempts[].outcome]')" \
             = '["failed","failed","failed","succeeded"]'
+      - name: Start the metrics profile, and check every panel
+        run: |
+          started=$SECONDS
+          docker compose --profile metrics pull --quiet prometheus grafana
+          echo "The download took $((SECONDS - started)) s"
+          docker compose --profile metrics up --detach --wait
+          # Prometheus needs a few scrapes before a rate has a value.
+          for _ in $(seq 20); do
+            if python3 monitoring/check.py > /dev/null; then break; fi
+            sleep 3
+          done
+          python3 monitoring/check.py --values
+          docker compose --profile metrics rm --stop --force metrics prometheus grafana
+          echo "The metrics profile took $((SECONDS - started)) s" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Stop the worker cleanly
         run: |
           worker=$(docker compose ps --quiet worker)
@@ -145,3 +163,21 @@ jobs:
       - name: Show logs
         if: failure()
         run: docker compose logs --no-color
+
+  loadtest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --locked
+      # Only shows that it works. Numbers from a shared CI machine mean nothing.
+      - name: Two short runs, and a report of them
+        run: |
+          uv run --no-sync python -m loadtest trial --only a-low,d
+          uv run --no-sync python -m loadtest report --folder .loadtest-trial/*/
+          jq --exit-status '.correctness.lost == 0 and .all_done' .loadtest-trial/*/[ad]-*.json

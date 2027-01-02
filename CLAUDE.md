@@ -8,7 +8,8 @@ The design, build order and acceptance criteria are in [docs/PLAN.md](docs/PLAN.
 relevant section before changing behaviour. If code and plan disagree, stop and ask.
 
 **Status:** steps 1 (skeleton), 2 (events API), 3 (worker), 4 (retries and replay) and 5 (in-flight limits)
-are built. Steps 6 and 7 are not.
+are built. Step 6 (metrics and baseline) is built, but the full load test has not run yet. Step 7 is
+not built.
 
 ## Stack
 
@@ -24,6 +25,8 @@ uv sync                          # install dependencies
 docker compose up -d --build     # start Postgres, run migrations, start API and worker (needs .env)
 uv run alembic upgrade head      # apply migrations by hand
 uv run webhook-relay --help      # CLI: create customers and API keys
+docker compose --profile metrics up -d --wait    # also Prometheus and Grafana (localhost:3000)
+uv run python -m loadtest trial --only b         # one short load test run; "run" is the full test
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy

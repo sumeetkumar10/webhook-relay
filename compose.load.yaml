@@ -13,7 +13,7 @@ x-quiet: &quiet
   interval: 1h
   timeout: 5s
   retries: 1
-  start_period: 60s
+  start_period: 180s  # Grafana needs over a minute while everything else starts
   start_interval: 500ms
 
 services:

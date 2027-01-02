@@ -27,8 +27,17 @@ TRIALS = ROOT / ".loadtest-trial"
 PLAN = ROOT / "docs" / "PLAN.md"
 
 
+def require_committed_code() -> None:
+    if changes := uncommitted_changes():
+        raise RefusedError(
+            "Commit these first, so that the results can name their code: " + ", ".join(changes)
+        )
+
+
 def measure(store: RunStore, runs: Sequence[tuple[Scenario, int]], *, trial: bool) -> None:
     """Run everything that has no result yet. Each result is on disk before the next run starts."""
+    if not trial:
+        require_committed_code()
     same = identity(trial=trial)
     store.check_same(same)
     missing = [(item, number) for item, number in runs if not store.is_done(item.key(number))]
@@ -41,6 +50,8 @@ def measure(store: RunStore, runs: Sequence[tuple[Scenario, int]], *, trial: boo
         key = scenario.key(number)
         # The code can change while this runs. Then the next result would be of other code.
         store.check_same(identity(trial=trial))
+        if not trial:
+            require_committed_code()
         print(f"{time.strftime('%H:%M:%S')} {position} of {len(missing)}: {key}", flush=True)
         store.note_start(key)
         result = asyncio.run(run_scenario(scenario))
@@ -111,8 +122,6 @@ def main() -> int:
             store = trial_store(whole_length=whole)
             measure(store, chosen(arguments.only, trial=True, whole_length=whole), trial=True)
         elif arguments.command == "run":
-            if changes := uncommitted_changes():
-                raise RefusedError("Commit these first: " + ", ".join(changes))
             measure(RunStore(RESULTS), chosen(None, trial=False, whole_length=True), trial=False)
         elif arguments.command == "status":
             show_status(RunStore(RESULTS))

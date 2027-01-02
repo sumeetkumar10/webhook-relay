@@ -4,8 +4,8 @@ A webhook delivery service, built in steps with Python, FastAPI and PostgreSQL. 
 sends an event once, and the service stores it, signs it and delivers it to each of the customer's
 endpoints, with retries and replay.
 
-**Status: step 5 of 7. It accepts events, delivers them, retries and replays, and limits the requests in
-flight.** What works today:
+**Status: step 6 of 7. It accepts events, delivers them, retries and replays, limits the requests in
+flight, and shows metrics. The load test is built, but has no results yet.** What works today:
 
 - Creating customers and API keys, and revoking keys, from the command line
 - Registering and reading endpoints over HTTP. Each endpoint gets a signing secret, which is shown
@@ -24,6 +24,7 @@ flight.** What works today:
 - Refusing to connect to private and internal addresses, checked again for every attempt
 - Reading an event, its deliveries and their attempts
 - Health and readiness checks
+- Metrics for Prometheus, and a Grafana dashboard
 
 **What the limits do not do.** They protect healthy customers from a few slow ones, not from any number: with the
 defaults, three customers with four slow endpoints each fill all 50 send slots of a worker. Section 7.10 of the plan
@@ -168,6 +169,29 @@ the data. After `unset COMPOSE_FILE`, the next `docker compose up` uses the stri
 deliveries to the local receiver fail with `blocked_scheme`.
 
 `docker compose up --detach --scale worker=2 worker` runs a second worker.
+
+## Metrics
+
+```bash
+docker compose --profile metrics up --detach --wait
+```
+
+This adds Prometheus and Grafana, with about 640 MB to download the first time. The dashboard is at
+<http://localhost:3000>, without a login. It can be looked at but not changed. Both are reachable only from
+this machine, and the service never shows metrics on its public port.
+
+`python3 monitoring/check.py --values` prints what every panel shows. Section 7.12 of the plan describes each
+metric.
+
+## Load test
+
+```bash
+uv run python -m loadtest trial --only a-low,b    # two short runs, to try it
+uv run python -m loadtest run                     # the full test, over two hours
+```
+
+It uses containers and a database of its own. If it is interrupted, the same command continues it. Method and
+results are in section 11 of the plan.
 
 ## Checks
 

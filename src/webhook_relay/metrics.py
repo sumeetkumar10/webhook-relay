@@ -186,8 +186,9 @@ class WorkerMetrics:
     def claim(self, result: str, seconds: float) -> None:
         """The result is claimed, raced, nothing or error.
 
-        Raced: the customer was locked, but another worker had been faster. Nothing: no customer could
-        be locked, because nothing is due, all of it is at its limit, or another worker holds it.
+        Raced: the customer was locked, but another worker had been faster. Nothing: no customer
+        could be locked, because nothing is due, all of it is at its limit, or another worker holds
+        it.
         """
         self._claim_seconds.labels(result).observe(seconds)
 
