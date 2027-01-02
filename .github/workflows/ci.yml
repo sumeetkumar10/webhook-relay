@@ -76,6 +76,14 @@ jobs:
           # Monitoring starts only when it is asked for, and Locust is not in the image.
           test "$(docker compose ps --services | sort | paste -sd ' ')" = "api postgres worker"
           if docker compose exec -T api python -c "import locust" 2> /dev/null; then exit 1; fi
+      - name: Start the metrics profile
+        # Before the deliveries, or the dashboard has nothing to show.
+        run: |
+          started=$SECONDS
+          docker compose --profile metrics pull --quiet prometheus grafana
+          echo "DOWNLOAD_SECONDS=$((SECONDS - started))" >> "$GITHUB_ENV"
+          docker compose --profile metrics up --detach --wait
+          echo "METRICS_SECONDS=$((SECONDS - started))" >> "$GITHUB_ENV"
       - name: Deliver a webhook to the demo receiver, as in README.md
         env:
           COMPOSE_FILE: compose.yaml:compose.demo.yaml
@@ -123,20 +131,18 @@ jobs:
           expect_status "$delivery" succeeded
           test "$(call "/v1/deliveries/$delivery" | jq -c '[.attempts[].outcome]')" \
             = '["failed","failed","failed","succeeded"]'
-      - name: Start the metrics profile, and check every panel
+      - name: Check every panel of the dashboard
         run: |
           started=$SECONDS
-          docker compose --profile metrics pull --quiet prometheus grafana
-          echo "The download took $((SECONDS - started)) s"
-          docker compose --profile metrics up --detach --wait
-          # Prometheus needs a few scrapes before a rate has a value.
+          # A rate needs a few scrapes before it has a value.
           for _ in $(seq 20); do
             if python3 monitoring/check.py > /dev/null; then break; fi
             sleep 3
           done
           python3 monitoring/check.py --values
           docker compose --profile metrics rm --stop --force metrics prometheus grafana
-          echo "The metrics profile took $((SECONDS - started)) s" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "The metrics profile took $((SECONDS - started + METRICS_SECONDS)) s," \
+            "$DOWNLOAD_SECONDS s of it for the download" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Stop the worker cleanly
         run: |
           worker=$(docker compose ps --quiet worker)
